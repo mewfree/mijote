@@ -33,9 +33,12 @@ agent (falling back to the first installed backend).
 ** keys
 
 The prompt is a vim-style editor: =i= / =Enter= insert, =Esc= back to normal,
-=Enter= send, =Shift-Enter= (or =Alt-Enter=, =Ctrl-J=) newline, =Up=/=Down= (and
-=k=/=j= in normal mode) for prompt history at the first/last line. Normal mode
-has motions (=h l j k 0 ^ $ w b e gg G=), operators (=d c y= + motion), =x p u
+=Enter= send (or queue while busy/starting), =Ctrl-Enter= / =Ctrl-s= send
+immediately (native ACP steering when supported, else interrupt & send),
+=Shift-Enter= (or =Alt-Enter=, =Ctrl-J=) newline, =Up=/=Down= (and =k=/=j= in
+normal mode) to edit queued messages (when empty) or browse prompt history at
+the first/last line, and =Ctrl-x= to clear queued messages. Normal mode has
+motions (=h l j k 0 ^ $ w b e gg G=), operators (=d c y= + motion), =x p u
 Ctrl-r= and counts. Bracketed paste works in insert mode; pastes over 3 lines
 or 500 characters collapse to a =[Pasted text #1 +N lines]= placeholder and
 expand on send.
@@ -56,6 +59,7 @@ App commands sit behind a leader, =Space= in normal mode or =Ctrl-a= anywhere
 | =o=         | session mode picker (also =/mode=, =Shift-Tab= cycles) |
 | =u=         | usage & context window breakdown modal            |
 | =t=         | toggle thoughts & tool details (also =Ctrl-o=)    |
+| =x=         | clear queued messages (also =Ctrl-x= in insert)   |
 | =m=         | toggle mouse capture                              |
 | =q=         | quit                                              |
 

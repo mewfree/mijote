@@ -6,13 +6,14 @@
 //! waits. We advertise no `fs`/`terminal` capabilities, so agents use
 //! their own tools and only talk to us for updates and permissions.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -247,6 +248,16 @@ pub enum Event {
     /// explicitly created a 5m or 1h cache entry, or `None` on a pure hit.
     CacheActivity {
         ttl: Option<CacheTtl>,
+    },
+    /// A mid-turn `_session/steering` request arrived after the active turn had
+    /// already settled (`outcome: "promptRequired"`), so the caller should
+    /// dispatch `text` as a regular `session/prompt`.
+    SteerPromptRequired(String),
+    /// A mid-turn `_session/steering` request returned an RPC error; the caller
+    /// can fall back to cancelling the running turn and sending `text`.
+    SteerFailed {
+        text: String,
+        message: String,
     },
     /// An update type we don't model yet (kept so nothing is silently lost).
     Other(String),
@@ -703,6 +714,37 @@ impl CancelHandle {
     }
 }
 
+#[derive(Debug)]
+enum Inbound {
+    Stdout(Value),
+    Closed,
+    Steer {
+        session_id: String,
+        text: String,
+        blocks: Vec<PromptBlock>,
+    },
+}
+
+/// Sends `_session/steering` mid-turn from another thread while `prompt_blocks`
+/// is running on the worker thread.
+#[derive(Clone, Debug)]
+pub struct SteerHandle {
+    tx: Sender<Inbound>,
+    session_id: String,
+}
+
+impl SteerHandle {
+    pub fn steer(&self, text: String, blocks: Vec<PromptBlock>) -> Result<(), AcpError> {
+        self.tx
+            .send(Inbound::Steer {
+                session_id: self.session_id.clone(),
+                text,
+                blocks,
+            })
+            .map_err(|_| AcpError::Closed)
+    }
+}
+
 fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), AcpError> {
     let mut line = serde_json::to_string(msg).map_err(|e| AcpError::Protocol(e.to_string()))?;
     line.push('\n');
@@ -715,14 +757,17 @@ fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), AcpError> {
 pub struct AcpClient {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
-    rx: Receiver<Value>,
+    tx: Sender<Inbound>,
+    rx: Receiver<Inbound>,
     next_id: u64,
+    pending_steers: HashMap<u64, String>,
     models: ModelState,
     effort: EffortState,
     modes: SessionModeState,
     commands: Vec<AvailableCommand>,
     usage: Option<UsageUpdate>,
     embedded_context: bool,
+    supports_steering: bool,
 }
 
 impl AcpClient {
@@ -738,27 +783,32 @@ impl AcpClient {
         let stdin = child.stdin.take().ok_or(AcpError::Closed)?;
         let stdout = child.stdout.take().ok_or(AcpError::Closed)?;
         let (tx, rx) = mpsc::channel();
+        let reader_tx = tx.clone();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(v).is_err() {
-                        break;
+                    if reader_tx.send(Inbound::Stdout(v)).is_err() {
+                        return;
                     }
                 }
             }
+            let _ = reader_tx.send(Inbound::Closed);
         });
         Ok(Self {
             child,
             stdin: Arc::new(Mutex::new(stdin)),
+            tx,
             rx,
             next_id: 0,
+            pending_steers: HashMap::new(),
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
             commands: Vec::new(),
             usage: None,
             embedded_context: false,
+            supports_steering: false,
         })
     }
 
@@ -772,6 +822,63 @@ impl AcpClient {
         CancelHandle {
             stdin: Arc::clone(&self.stdin),
             session_id: session_id.to_string(),
+        }
+    }
+
+    /// A handle that can inject a mid-turn `_session/steering` message from
+    /// another thread while `prompt_blocks` is running.
+    pub fn steer_handle(&self, session_id: &str) -> SteerHandle {
+        SteerHandle {
+            tx: self.tx.clone(),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    fn send_steer(
+        &mut self,
+        session_id: &str,
+        text: String,
+        blocks: &[PromptBlock],
+    ) -> Result<(), AcpError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let prompt: Vec<Value> = blocks.iter().map(PromptBlock::to_json).collect();
+        self.pending_steers.insert(id, text);
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "_session/steering",
+            "params": {
+                "sessionId": session_id,
+                "prompt": prompt,
+                "_meta": {
+                    "steering": {
+                        "idleBehavior": "promptRequired",
+                    },
+                },
+            },
+        }))
+    }
+
+    fn handle_steer_response(&mut self, rid: u64, msg: &Value, on_event: &mut dyn FnMut(Event)) {
+        let Some(text) = self.pending_steers.remove(&rid) else {
+            return;
+        };
+        if let Some(err) = msg.get("error") {
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("steering failed")
+                .to_string();
+            on_event(Event::SteerFailed { text, message });
+            return;
+        }
+        let outcome = msg
+            .pointer("/result/outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("injected");
+        if outcome == "promptRequired" {
+            on_event(Event::SteerPromptRequired(text));
         }
     }
 
@@ -813,34 +920,75 @@ impl AcpClient {
         on_event(ev);
     }
 
+    fn dispatch_idle_stdout(
+        &mut self,
+        msg: Value,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<(), AcpError> {
+        let method = msg.get("method").and_then(Value::as_str);
+        match (method, msg.get("id")) {
+            (None, Some(rid)) => {
+                if let Some(rid_u64) = rid.as_u64() {
+                    self.handle_steer_response(rid_u64, &msg, on_event);
+                }
+            }
+            (Some("session/update"), None) => {
+                if let Some(update) = msg.pointer("/params/update") {
+                    self.handle_session_update(update, on_event);
+                }
+            }
+            (Some("_claude/sdkMessage"), None) => {
+                if let Some(ev) = parse_claude_sdk_cache(&msg["params"]) {
+                    on_event(ev);
+                }
+            }
+            (Some(_), Some(rid)) => {
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32601, "message": "method not supported"}
+                });
+                self.send(&reply)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Non-blocking drain of unsolicited agent notifications (such as
     /// `available_commands_update` or `config_option_update` emitted between turns).
     pub fn poll_updates(&mut self, mut on_event: impl FnMut(Event)) -> Result<(), AcpError> {
-        while let Ok(msg) = self.rx.try_recv() {
-            let method = msg.get("method").and_then(Value::as_str);
-            match (method, msg.get("id")) {
-                (Some("session/update"), None) => {
-                    if let Some(update) = msg.pointer("/params/update") {
-                        self.handle_session_update(update, &mut on_event);
-                    }
+        while let Ok(inbound) = self.rx.try_recv() {
+            match inbound {
+                Inbound::Closed => return Err(AcpError::Closed),
+                Inbound::Steer { text, .. } => {
+                    on_event(Event::SteerPromptRequired(text));
                 }
-                (Some("_claude/sdkMessage"), None) => {
-                    if let Some(ev) = parse_claude_sdk_cache(&msg["params"]) {
-                        on_event(ev);
-                    }
+                Inbound::Stdout(msg) => {
+                    self.dispatch_idle_stdout(msg, &mut on_event)?;
                 }
-                (Some(_), Some(rid)) => {
-                    let reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": rid,
-                        "error": {"code": -32601, "message": "method not supported"}
-                    });
-                    self.send(&reply)?;
-                }
-                _ => {}
             }
         }
         Ok(())
+    }
+
+    fn drain_pending_steers(&mut self, on_event: &mut dyn FnMut(Event), timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.pending_steers.is_empty() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match self.rx.recv_timeout(rem) {
+                Ok(Inbound::Closed) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => break,
+                Ok(Inbound::Steer { text, .. }) => {
+                    on_event(Event::SteerPromptRequired(text));
+                }
+                Ok(Inbound::Stdout(msg)) => {
+                    let _ = self.dispatch_idle_stdout(msg, on_event);
+                }
+            }
+        }
     }
 
     /// Send a request and block until its response, dispatching any
@@ -849,6 +997,7 @@ impl AcpClient {
         &mut self,
         method: &str,
         params: Value,
+        allow_steer: bool,
         on_event: &mut dyn FnMut(Event),
         on_permission: &mut dyn FnMut(&PermissionRequest) -> Option<String>,
         on_elicitation: &mut dyn FnMut(&ElicitationRequest) -> ElicitationResponse,
@@ -857,10 +1006,25 @@ impl AcpClient {
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         loop {
-            let msg = self.rx.recv().map_err(|_| AcpError::Closed)?;
+            let msg = match self.rx.recv().map_err(|_| AcpError::Closed)? {
+                Inbound::Closed => return Err(AcpError::Closed),
+                Inbound::Steer {
+                    session_id,
+                    text,
+                    blocks,
+                } => {
+                    if allow_steer {
+                        self.send_steer(&session_id, text, &blocks)?;
+                    } else {
+                        on_event(Event::SteerPromptRequired(text));
+                    }
+                    continue;
+                }
+                Inbound::Stdout(msg) => msg,
+            };
             let method = msg.get("method").and_then(Value::as_str);
             match (method, msg.get("id")) {
-                // Response to one of our requests.
+                // Response to our active request.
                 (None, Some(rid)) if rid.as_u64() == Some(id) => {
                     if let Some(err) = msg.get("error") {
                         return Err(AcpError::Rpc {
@@ -873,6 +1037,12 @@ impl AcpClient {
                         });
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+                // Response to a mid-turn steering request.
+                (None, Some(rid)) => {
+                    if let Some(rid_u64) = rid.as_u64() {
+                        self.handle_steer_response(rid_u64, &msg, on_event);
+                    }
                 }
                 // Notification.
                 (Some("session/update"), None) => {
@@ -915,9 +1085,14 @@ impl AcpClient {
     }
 
     fn call_quiet(&mut self, method: &str, params: Value) -> Result<Value, AcpError> {
-        self.call(method, params, &mut |_| {}, &mut |_| None, &mut |_| {
-            ElicitationResponse::Cancel
-        })
+        self.call(
+            method,
+            params,
+            false,
+            &mut |_| {},
+            &mut |_| None,
+            &mut |_| ElicitationResponse::Cancel,
+        )
     }
 
     /// Negotiate version and capabilities. Returns the agent's display name.
@@ -942,6 +1117,10 @@ impl AcpClient {
             .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.supports_steering = result
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(result
             .pointer("/agentInfo/title")
             .or_else(|| result.pointer("/agentInfo/name"))
@@ -953,6 +1132,12 @@ impl AcpClient {
     /// Whether the agent advertised `promptCapabilities.embeddedContext`.
     pub fn supports_embedded_context(&self) -> bool {
         self.embedded_context
+    }
+
+    /// Whether the agent advertised `_meta.steering.supported` for mid-turn
+    /// `_session/steering` injection.
+    pub fn supports_steering(&self) -> bool {
+        self.supports_steering
     }
 
     pub fn new_session(&mut self, cwd: &Path) -> Result<String, AcpError> {
@@ -1167,6 +1352,7 @@ impl AcpClient {
                 "sessionId": session_id,
                 "prompt": prompt,
             }),
+            true,
             &mut on_event,
             &mut on_permission,
             &mut on_elicitation,
@@ -1177,6 +1363,9 @@ impl AcpClient {
             .ok_or_else(|| AcpError::Protocol("session/prompt: missing stopReason".into()))?;
         if let Some(usage) = result.get("usage").and_then(TokenUsage::parse) {
             on_event(Event::TurnUsage(usage));
+        }
+        if !self.pending_steers.is_empty() {
+            self.drain_pending_steers(&mut on_event, Duration::from_millis(250));
         }
         Ok(StopReason::parse(reason))
     }
@@ -2901,6 +3090,180 @@ for line in sys.stdin:
             vec![Event::CacheActivity {
                 ttl: Some(CacheTtl::OneHour)
             }]
+        );
+    }
+
+    #[test]
+    fn steering_capability_and_mid_turn_injection_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":1,
+            "agentInfo":{"name":"fake-steer"},
+            "_meta":{"steering":{"supported":True}}
+        }}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        prompt_id = mid
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working..."}}
+        }}), flush=True)
+        # Wait for the steering request on stdin.
+        steer_line = sys.stdin.readline()
+        steer = json.loads(steer_line)
+        assert steer["method"] == "_session/steering"
+        assert steer["params"]["_meta"]["steering"]["idleBehavior"] == "promptRequired"
+        text = steer["params"]["prompt"][0]["text"]
+        print(json.dumps({"jsonrpc":"2.0","id":steer["id"],"result":{"outcome":"injected"}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"steered:" + text}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        client.initialize().unwrap();
+        assert!(client.supports_steering());
+        let sid = client.new_session(dir.path()).unwrap();
+        let steer = client.steer_handle(&sid);
+        let mut events = Vec::new();
+        let mut sent_steer = false;
+        let stop = client
+            .prompt(
+                &sid,
+                "start",
+                |ev| {
+                    if !sent_steer && matches!(ev, Event::AgentText(_)) {
+                        sent_steer = true;
+                        steer
+                            .steer(
+                                "pivot now".into(),
+                                vec![PromptBlock::Text("pivot now".into())],
+                            )
+                            .unwrap();
+                    }
+                    events.push(ev);
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(
+            events,
+            vec![
+                Event::AgentText("working...".into()),
+                Event::AgentText("steered:pivot now".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn steer_prompt_required_error_and_idle_emit_fallback_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+turn = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":1,
+            "_meta":{"steering":{"supported":True}}
+        }}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        turn += 1
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chunk"}}
+        }}), flush=True)
+        steer = json.loads(sys.stdin.readline())
+        if turn == 1:
+            # Simulate turn settling right before steering lands.
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":steer["id"],"result":{"outcome":"promptRequired"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":steer["id"],"error":{"code":-32601,"message":"not supported"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        client.initialize().unwrap();
+        let sid = client.new_session(dir.path()).unwrap();
+        let steer = client.steer_handle(&sid);
+
+        // Turn 1: promptRequired races behind session/prompt response and is drained before return.
+        let mut ev1 = Vec::new();
+        let mut sent = false;
+        let stop = client
+            .prompt(
+                &sid,
+                "t1",
+                |ev| {
+                    if !sent && matches!(ev, Event::AgentText(_)) {
+                        sent = true;
+                        steer
+                            .steer("race".into(), vec![PromptBlock::Text("race".into())])
+                            .unwrap();
+                    }
+                    ev1.push(ev);
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(
+            ev1.contains(&Event::SteerPromptRequired("race".into())),
+            "{ev1:?}"
+        );
+
+        // Turn 2: RPC error emits SteerFailed.
+        let mut ev2 = Vec::new();
+        let mut sent = false;
+        client
+            .prompt(
+                &sid,
+                "t2",
+                |ev| {
+                    if !sent && matches!(ev, Event::AgentText(_)) {
+                        sent = true;
+                        steer
+                            .steer("err".into(), vec![PromptBlock::Text("err".into())])
+                            .unwrap();
+                    }
+                    ev2.push(ev);
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert!(
+            ev2.contains(&Event::SteerFailed {
+                text: "err".into(),
+                message: "not supported".into(),
+            }),
+            "{ev2:?}"
+        );
+
+        // Idle steer delivered via poll_updates immediately produces SteerPromptRequired.
+        steer
+            .steer(
+                "idle-steer".into(),
+                vec![PromptBlock::Text("idle-steer".into())],
+            )
+            .unwrap();
+        let mut idle_ev = Vec::new();
+        client.poll_updates(|ev| idle_ev.push(ev)).unwrap();
+        assert_eq!(
+            idle_ev,
+            vec![Event::SteerPromptRequired("idle-steer".into())]
         );
     }
 }

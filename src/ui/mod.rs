@@ -47,17 +47,30 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 
 const MAX_INPUT_ROWS: u16 = 6;
+const MAX_QUEUE_VISIBLE: usize = 3;
 const MAX_TOOL_DIFF_LINES: usize = 16;
 const MAX_TOOL_TEXT_LINES: usize = 10;
 
-/// Screen areas: header, transcript, prompt box, status bar. Shared by
-/// rendering and mouse hit-testing so they cannot drift apart.
-fn layout(area: Rect, input_lines: usize) -> [Rect; 4] {
+/// Number of vertical rows reserved for the queued-messages tray above the
+/// prompt box (`0` when the session has no queued prompts).
+pub fn queue_height(s: &Session) -> u16 {
+    if s.queue.is_empty() {
+        return 0;
+    }
+    (1 + s.queue.len().min(MAX_QUEUE_VISIBLE)) as u16
+}
+
+/// Screen areas: header, transcript, queued tray, prompt box, status bar.
+/// Shared by rendering and mouse hit-testing so they cannot drift apart.
+fn layout(area: Rect, input_lines: usize, queue_rows: u16) -> [Rect; 5] {
     // The prompt box grows with the number of lines typed, up to a cap.
     let rows = (input_lines as u16).min(MAX_INPUT_ROWS);
+    let max_queue = area.height.saturating_sub(rows + 2 + 1 + 1 + 3);
+    let q = queue_rows.min(max_queue);
     Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(q),
         Constraint::Length(rows + 2),
         Constraint::Length(1),
     ])
@@ -73,13 +86,13 @@ pub enum Region {
 }
 
 /// The transcript's screen rectangle.
-pub fn transcript_area(area: Rect, input_lines: usize) -> Rect {
-    layout(area, input_lines)[1]
+pub fn transcript_area(area: Rect, input_lines: usize, queue_rows: u16) -> Rect {
+    layout(area, input_lines, queue_rows)[1]
 }
 
 /// Map a terminal cell to the region it falls in, for a terminal of `area`.
-pub fn locate(area: Rect, input_lines: usize, col: u16, row: u16) -> Region {
-    let [_, transcript, input, _] = layout(area, input_lines);
+pub fn locate(area: Rect, input_lines: usize, queue_rows: u16, col: u16, row: u16) -> Region {
+    let [_, transcript, _, input, _] = layout(area, input_lines, queue_rows);
     let at = |r: Rect| r.contains((col, row).into());
     if at(transcript) {
         Region::Transcript
@@ -92,9 +105,14 @@ pub fn locate(area: Rect, input_lines: usize, col: u16, row: u16) -> Region {
 
 pub fn render(f: &mut Frame, app: &App) {
     app.cursor_pos.set(None);
-    let [header, transcript, input, status] = layout(f.area(), app.input.line_count());
+    let queue_rows = app.current().map_or(0, queue_height);
+    let [header, transcript, queue, input, status] =
+        layout(f.area(), app.input.line_count(), queue_rows);
     render_header(f, app, header);
     render_transcript(f, app, transcript);
+    if queue.height > 0 {
+        render_queue(f, app, queue);
+    }
     render_input(f, app, input);
     render_status(f, app, status);
 
@@ -1712,6 +1730,116 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
     *app.transcript_text.borrow_mut() = text;
 }
 
+fn render_queue(f: &mut Frame, app: &App, area: Rect) {
+    let Some(s) = app.current() else { return };
+    if s.queue.is_empty() || area.height == 0 || area.width < 6 {
+        return;
+    }
+    let width = area.width as usize;
+    let count = s.queue.len();
+    let header_spans = if s.is_interrupting() {
+        let mut sp = vec![
+            Span::styled("  ↳ ", Style::new().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::styled("sending next (interrupting…)", Style::new().fg(WARN)),
+        ];
+        if count > 1 {
+            sp.push(Span::styled(format!(" · +{} queued", count - 1), DIM));
+        }
+        sp.push(Span::styled("  ·  ↑ edit · ^X clear", DIM));
+        sp
+    } else if s.status == Status::Idle {
+        vec![
+            Span::styled("  ↳ ", Style::new().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("queued ({count} · paused)"), Style::new().fg(WARN)),
+            Span::styled("  ·  Enter resume · ↑ edit · ^X clear", DIM),
+        ]
+    } else if s.status == Status::Starting {
+        vec![
+            Span::styled("  ↳ ", Style::new().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("queued ({count} · waiting for agent)"), DIM),
+            Span::styled("  ·  ↑ edit · ^X clear", DIM),
+        ]
+    } else {
+        let now_label = if s.supports_steering() {
+            "^S steer"
+        } else {
+            "^S send now"
+        };
+        vec![
+            Span::styled("  ↳ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("queued ({count})"), Style::new().fg(ACCENT)),
+            Span::styled(format!("  ·  {now_label} · ↑ edit · ^X clear"), DIM),
+        ]
+    };
+
+    let mut lines = vec![Line::from(truncate_spans(header_spans, width))];
+    let item_slots = (area.height as usize).saturating_sub(1);
+    if item_slots > 0 {
+        let has_overflow = count > item_slots;
+        let show = if has_overflow && item_slots >= 2 {
+            item_slots - 1
+        } else {
+            count.min(item_slots)
+        };
+        for (i, msg) in s.queue.iter().take(show).enumerate() {
+            let preview: String = msg
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ↵ ");
+            let (prefix, prefix_style) = if i == 0 && s.is_interrupting() {
+                ("    » ".to_string(), Style::new().fg(WARN))
+            } else {
+                (format!("    {}. ", i + 1), DIM)
+            };
+            let room = width.saturating_sub(str_width(&prefix)).max(1);
+            lines.push(Line::from(vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(fit(&preview, room), Style::new().fg(CODE_FG)),
+            ]));
+        }
+        if has_overflow && item_slots >= 2 {
+            let more = count - show;
+            lines.push(Line::styled(format!("    … (+{more} more)"), DIM));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn prompt_action_hint(s: &Session, input_empty: bool, max_width: usize) -> Option<Line<'static>> {
+    if max_width < 12 {
+        return None;
+    }
+    let candidates: Vec<Line<'static>> = if s.status == Status::Running {
+        let now_label = if s.supports_steering() {
+            "steer"
+        } else {
+            "send now"
+        };
+        vec![
+            hint_line(&[("Enter", "queue"), ("^Enter/^S", now_label)]),
+            hint_line(&[("Enter", "queue"), ("^S", now_label)]),
+            hint_line(&[("Enter", "queue")]),
+        ]
+    } else if s.status == Status::Starting {
+        vec![
+            hint_line(&[("Enter", "queue until ready")]),
+            hint_line(&[("Enter", "queue")]),
+        ]
+    } else if s.status == Status::Idle && !s.queue.is_empty() && input_empty {
+        vec![
+            hint_line(&[("Enter", "resume queue"), ("^X", "clear")]),
+            hint_line(&[("Enter", "resume")]),
+        ]
+    } else {
+        return None;
+    };
+    candidates
+        .into_iter()
+        .find(|line| line.width() <= max_width)
+}
+
 fn render_input(f: &mut Frame, app: &App, area: Rect) {
     let active = app.mode == Mode::Insert;
     let border = if active { ACCENT } else { Color::DarkGray };
@@ -1725,6 +1853,9 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         if let Some(title) = prompt_usage_title(&s.usage, max_title_w) {
             block = block.title_top(title.right_aligned());
         }
+        if let Some(hint) = prompt_action_hint(s, app.input.is_empty(), max_title_w) {
+            block = block.title_bottom(hint.right_aligned());
+        }
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1733,6 +1864,11 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
     let lines: Vec<Line> = if app.input.is_empty() && !active {
         let hint = if app.sessions.is_empty() {
             "press i or Enter to start a session"
+        } else if app
+            .current()
+            .is_some_and(|s| s.is_busy() || s.status == Status::Starting)
+        {
+            "press i to queue a follow-up"
         } else {
             "press i to write a prompt"
         };
@@ -1976,6 +2112,7 @@ fn render_leader_popup(f: &mut Frame, app: &App, status: Rect) {
         ("o", "mode"),
         ("u", "usage & context"),
         ("t", trace_label),
+        ("x", "clear queue"),
     ];
     let view_items: &[(&str, &str)] = &[
         ("/", "search"),
@@ -2286,7 +2423,13 @@ fn render_switcher(f: &mut Frame, app: &App) {
                     Style::new().fg(OK).add_modifier(Modifier::BOLD),
                 ))
             } else if s.status != Status::Idle {
-                Some((status_label(s).0, Style::new().fg(c)))
+                let mut label = status_label(s).0;
+                if !s.queue.is_empty() {
+                    label.push_str(&format!(" · {} queued", s.queue.len()));
+                }
+                Some((label, Style::new().fg(c)))
+            } else if !s.queue.is_empty() {
+                Some((format!("{} queued", s.queue.len()), Style::new().fg(WARN)))
             } else {
                 None
             };
@@ -2574,10 +2717,10 @@ fn render_help(f: &mut Frame) {
     let lines = vec![
         heading("prompt (vim)"),
         row("i / Enter", "insert mode, Esc for normal"),
+        row("Enter / C-s", "send or queue / send now (also C-Enter)"),
         row("S-Enter / C-j", "insert newline (also Alt-Enter)"),
-        row("↑/↓ (k/j)", "prompt history (at first/last line)"),
-        row("/  @", "slash commands & workspace file mentions"),
-        row("d c y u C-r", "operators, undo/redo & vim motions"),
+        row("↑/↓  C-x", "edit queued or history · clear queue"),
+        row("/ @  d c y u", "slash, mentions, vim operators & undo"),
         Line::from(""),
         heading("commands (Space in normal · C-a anywhere)"),
         pair("n", "new worktree", "N", "new here"),
@@ -2585,17 +2728,13 @@ fn render_help(f: &mut Frame) {
         pair("d", "close session", "r", "rename session"),
         pair("M", "model (/model)", "e", "effort (/effort)"),
         pair("o", "mode (/mode)", "u", "usage & context"),
-        pair("t", "thoughts & tools", "m", "toggle mouse"),
-        pair("/", "search", "g / G", "top / bottom"),
-        pair("?", "help", "q", "quit"),
+        pair("t", "thoughts & tools", "x", "clear queue"),
+        pair("m / /", "mouse / search", "g/G ? q", "scroll / help / quit"),
         Line::from(""),
         heading("session & scroll"),
-        row("S-Tab", "cycle session mode"),
-        row("C-o / click", "toggle thoughts & tool details"),
-        row("PgUp/Dn C-u/d", "scroll transcript (half-page in normal)"),
-        row("/  n / N", "search transcript, next / prev match"),
-        row("drag", "select and copy transcript text"),
-        row("C-c / C-d", "cancel turn or quit / quit (insert/modal)"),
+        row("S-Tab / C-o", "cycle session mode / toggle details"),
+        row("PgUp/Dn C-u/d", "scroll transcript · / n N search"),
+        row("C-c / C-d", "cancel turn or quit / quit · drag copy"),
     ];
 
     let area = centered(f.area(), 68, lines.len() as u16 + 4);
@@ -4381,7 +4520,7 @@ mod tests {
 
         let transcript_highlights = |term: &Terminal<TestBackend>, app: &App| {
             let buf = term.backend().buffer();
-            let view = transcript_area(buf.area, app.input.line_count());
+            let view = transcript_area(buf.area, app.input.line_count(), 0);
             let mut cur_hl = String::new();
             let mut other_hl = String::new();
             for y in view.y..view.bottom() {
@@ -5412,5 +5551,75 @@ mod tests {
         let nar_screen = dump(&narrow);
         assert!(nar_screen.contains("commands"), "{nar_screen}");
         assert!(nar_screen.contains("new worktree"), "{nar_screen}");
+    }
+
+    #[test]
+    fn render_shows_queue_tray_overflow_interrupting_paused_and_prompt_hints() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            PathBuf::from("/work"),
+            PathBuf::from("/wt"),
+            crate::store::Store::new(tempfile::tempdir().unwrap().keep()),
+            tx,
+        );
+        let (mut s, _) = Session::detached(0, find("claude").unwrap());
+        s.status = Status::Idle;
+        s.send_prompt("initial prompt".into());
+        s.queue.push_back("first follow-up".into());
+        s.queue.push_back("line one\nline two".into());
+        s.queue.push_back("third follow-up".into());
+        s.queue.push_back("fourth follow-up".into());
+        app.sessions.push(s);
+        app.mode = Mode::Insert;
+
+        // Running with 4 queued items: shows tray, multi-line preview `↵`, overflow, and prompt hint.
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&term);
+        assert!(screen.contains("queued (4)"), "{screen}");
+        assert!(screen.contains("first follow-up"), "{screen}");
+        assert!(screen.contains("line one ↵ line two"), "{screen}");
+        assert!(screen.contains("(+2 more)"), "{screen}");
+        assert!(screen.contains("Enter queue"), "{screen}");
+        assert!(screen.contains("send now"), "{screen}");
+
+        // `locate` and `transcript_area` account for the queue tray cleanly.
+        let qh = queue_height(&app.sessions[0]);
+        assert_eq!(qh, 4);
+        let area = Rect::new(0, 0, 90, 24);
+        let t_area = transcript_area(area, 1, qh);
+        assert_eq!(locate(area, 1, qh, 5, t_area.bottom()), Region::Other);
+        assert_eq!(locate(area, 1, qh, 5, t_area.bottom() + qh), Region::Input);
+
+        // Interrupting state shows `sending next (interrupting…)` and `»` marker.
+        app.sessions[0].send_now("urgent now".into());
+        term.draw(|f| render(f, &app)).unwrap();
+        let int_screen = dump(&term);
+        assert!(
+            int_screen.contains("sending next (interrupting…)"),
+            "{int_screen}"
+        );
+        assert!(int_screen.contains("» urgent now"), "{int_screen}");
+
+        // Paused state (Idle with remaining queue) shows `paused` and `Enter resume`.
+        app.sessions[0].cancel();
+        app.sessions[0].apply(crate::session::UiMsg::TurnDone(
+            crate::agent::acp::StopReason::Cancelled,
+        ));
+        term.draw(|f| render(f, &app)).unwrap();
+        let paused = dump(&term);
+        assert!(paused.contains("paused"), "{paused}");
+        assert!(paused.contains("Enter resume"), "{paused}");
+
+        // Switcher shows queued count for sessions with queued prompts.
+        app.mode = Mode::Switcher;
+        term.draw(|f| render(f, &app)).unwrap();
+        let sw = dump(&term);
+        assert!(sw.contains("queued"), "{sw}");
+
+        // Tiny terminal shrinks queue tray without starving transcript or panicking.
+        app.mode = Mode::Insert;
+        let mut tiny = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        tiny.draw(|f| render(f, &app)).unwrap();
     }
 }

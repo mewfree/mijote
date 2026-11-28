@@ -1,6 +1,7 @@
 //! One agent conversation: the transcript model plus the worker thread that
 //! owns the ACP client. Never imports from `ui` or `app`.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -10,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::acp::{
     AcpClient, AvailableCommand, CacheTtl, CancelHandle, CostInfo, EffortState, ElicitationRequest,
-    ElicitationResponse, Event, ModelState, PermissionRequest, SessionModeState, StopReason,
-    TokenUsage, ToolContent, UsageUpdate,
+    ElicitationResponse, Event, ModelState, PermissionRequest, SessionModeState, SteerHandle,
+    StopReason, TokenUsage, ToolContent, UsageUpdate,
 };
 use crate::agent::{install, AgentSpec};
 use crate::store::{self, Record};
@@ -164,17 +165,40 @@ impl SessionUsage {
     }
 }
 
+/// Handshake payload sent when a session's ACP worker finishes startup.
+#[derive(Debug)]
+pub struct ReadyInfo {
+    pub cancel: CancelHandle,
+    pub steer: SteerHandle,
+    pub supports_steering: bool,
+    pub embedded_context: bool,
+    pub models: ModelState,
+    pub effort: EffortState,
+    pub modes: SessionModeState,
+    pub commands: Vec<AvailableCommand>,
+    pub usage: Option<UsageUpdate>,
+}
+
+/// Result of submitting a prompt to a session (either normally or immediately).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Dispatched immediately as a new `session/prompt` turn.
+    Sent,
+    /// Appended (or prepended) to the session's queue while busy or starting.
+    Queued,
+    /// Injected into the running turn via native ACP `_session/steering`.
+    Steered,
+    /// Cancelled the running turn and placed the prompt at the front of the
+    /// queue so it dispatches as soon as cancellation settles.
+    Interrupting,
+    /// Session cannot accept prompts (e.g. `Status::Failed`).
+    Rejected,
+}
+
 /// Worker -> UI messages.
 #[derive(Debug)]
 pub enum UiMsg {
-    Ready(
-        CancelHandle,
-        ModelState,
-        EffortState,
-        SessionModeState,
-        Vec<AvailableCommand>,
-        Option<UsageUpdate>,
-    ),
+    Ready(Box<ReadyInfo>),
     /// `session/set_model` failed; the model is unchanged.
     ModelFailed(String),
     /// Setting the effort level failed; the effort is unchanged.
@@ -219,6 +243,9 @@ pub struct Session {
     pub attention: bool,
     pub pending: Option<PermissionRequest>,
     pub pending_question: Option<ElicitationRequest>,
+    /// FIFO queue of follow-up prompts waiting to run once the session is ready
+    /// or the current turn finishes.
+    pub queue: VecDeque<String>,
     pub worktree: Option<Worktree>,
     /// Cached git dirty/ahead counts for `worktree`.
     pub worktree_state: Option<WorktreeState>,
@@ -240,7 +267,21 @@ pub struct Session {
     pub commands: Vec<AvailableCommand>,
     /// Live context window, cost, and token usage reported by the agent.
     pub usage: SessionUsage,
+    /// Working directory of the agent (worktree path or launch cwd).
+    dir: PathBuf,
+    /// Whether the agent advertised `promptCapabilities.embeddedContext`.
+    embedded_context: bool,
+    /// Whether the agent advertised `_meta.steering.supported`.
+    supports_steering: bool,
+    /// Set when `send_now` cancelled an active turn so the front queued prompt
+    /// dispatches automatically once `StopReason::Cancelled` arrives.
+    interrupt_for_next: bool,
+    /// Already-echoed steered prompts that received `promptRequired` or an RPC
+    /// error and must be dispatched as a normal turn without duplicating
+    /// `Entry::User`.
+    steer_fallback: VecDeque<String>,
     cancel: Option<CancelHandle>,
+    steer: Option<SteerHandle>,
     cmd_tx: Sender<WorkerCmd>,
     perm_tx: Sender<Option<String>>,
     question_tx: Sender<ElicitationResponse>,
@@ -266,6 +307,7 @@ impl Session {
         let (perm_tx, perm_rx) = mpsc::channel();
         let (question_tx, question_rx) = mpsc::channel();
         let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
+        let worker_dir = dir.clone();
         let preferred_model = model.clone();
         let preferred_effort = effort.clone();
         let preferred_mode = mode.clone();
@@ -273,7 +315,7 @@ impl Session {
             worker(
                 id,
                 spec,
-                dir,
+                worker_dir,
                 preferred_model,
                 preferred_effort,
                 preferred_mode,
@@ -283,7 +325,7 @@ impl Session {
                 question_rx,
             )
         });
-        let mut s = Self::new(id, spec, cmd_tx, perm_tx, question_tx);
+        let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
         s.worktree = worktree;
         s.refresh_worktree_state();
         s.preferred_model = model;
@@ -296,6 +338,7 @@ impl Session {
     fn new(
         id: usize,
         spec: &'static AgentSpec,
+        dir: PathBuf,
         cmd_tx: Sender<WorkerCmd>,
         perm_tx: Sender<Option<String>>,
         question_tx: Sender<ElicitationResponse>,
@@ -310,6 +353,7 @@ impl Session {
             attention: false,
             pending: None,
             pending_question: None,
+            queue: VecDeque::new(),
             worktree: None,
             worktree_state: None,
             turn_started: None,
@@ -321,7 +365,13 @@ impl Session {
             preferred_mode: None,
             commands: Vec::new(),
             usage: SessionUsage::default(),
+            dir,
+            embedded_context: false,
+            supports_steering: false,
+            interrupt_for_next: false,
+            steer_fallback: VecDeque::new(),
             cancel: None,
+            steer: None,
             cmd_tx,
             perm_tx,
             question_tx,
@@ -350,7 +400,7 @@ impl Session {
         let (perm_tx, perm_rx) = mpsc::channel();
         let (question_tx, question_rx) = mpsc::channel();
         (
-            Self::new(id, spec, cmd_tx, perm_tx, question_tx),
+            Self::new(id, spec, PathBuf::from("."), cmd_tx, perm_tx, question_tx),
             perm_rx,
             question_rx,
         )
@@ -482,15 +532,133 @@ impl Session {
         }
     }
 
+    /// Whether the session is currently mid-turn (running or waiting on a
+    /// permission/question prompt).
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
+        )
+    }
+
+    /// Whether the agent advertised native ACP mid-turn steering (`_session/steering`).
+    pub fn supports_steering(&self) -> bool {
+        self.supports_steering
+    }
+
+    /// Whether the session is currently cancelling a running turn in order to
+    /// dispatch the front queued prompt immediately.
+    pub fn is_interrupting(&self) -> bool {
+        self.interrupt_for_next
+    }
+
     pub fn send_prompt(&mut self, text: String) {
         if !self.can_prompt() {
             return;
         }
-        self.entries.push(Entry::User(text.clone()));
+        self.send_prompt_inner(text, true);
+    }
+
+    fn send_prompt_inner(&mut self, text: String, echo_user: bool) {
+        if echo_user {
+            self.entries.push(Entry::User(text.clone()));
+        }
         self.status = Status::Running;
         self.attention = false;
         self.turn_started = Some(Instant::now());
         let _ = self.cmd_tx.send(WorkerCmd::Prompt(text));
+    }
+
+    /// Submit a prompt normally: sends immediately when idle, otherwise appends
+    /// to the session's FIFO queue (including while `Status::Starting`).
+    pub fn queue_prompt(&mut self, text: String) -> SubmitOutcome {
+        if self.status == Status::Failed {
+            return SubmitOutcome::Rejected;
+        }
+        if self.can_prompt() {
+            self.send_prompt(text);
+            SubmitOutcome::Sent
+        } else {
+            self.queue.push_back(text);
+            SubmitOutcome::Queued
+        }
+    }
+
+    /// Submit a prompt immediately:
+    /// - When idle: starts a turn right away.
+    /// - When running and the agent supports native ACP steering: injects via
+    ///   `_session/steering` without cancelling the turn.
+    /// - When running without steering: cancels the active turn and prepends
+    ///   the prompt to the front of the queue so it dispatches on settlement.
+    /// - When starting: prepends to the front of the queue so it runs on `Ready`.
+    pub fn send_now(&mut self, text: String) -> SubmitOutcome {
+        if self.status == Status::Failed {
+            return SubmitOutcome::Rejected;
+        }
+        if self.can_prompt() {
+            self.send_prompt(text);
+            return SubmitOutcome::Sent;
+        }
+        if self.status == Status::Starting {
+            self.queue.push_front(text);
+            return SubmitOutcome::Queued;
+        }
+        if self.status == Status::Running && self.supports_steering {
+            if let Some(steer) = &self.steer {
+                let blocks = crate::files::expand_mentions(&text, &self.dir, self.embedded_context);
+                if steer.steer(text.clone(), blocks).is_ok() {
+                    self.entries.push(Entry::User(text));
+                    self.attention = false;
+                    return SubmitOutcome::Steered;
+                }
+            }
+        }
+        self.queue.push_front(text);
+        self.interrupt_for_next = true;
+        self.cancel_raw();
+        SubmitOutcome::Interrupting
+    }
+
+    /// Pop the front queued prompt and dispatch it immediately (sending if idle,
+    /// or steering / interrupting if busy).
+    pub fn send_next_queued(&mut self) -> SubmitOutcome {
+        let Some(text) = self.queue.pop_front() else {
+            return SubmitOutcome::Rejected;
+        };
+        if self.queue.is_empty() {
+            self.interrupt_for_next = false;
+        }
+        self.send_now(text)
+    }
+
+    /// Remove and return the most recently queued prompt (for editing).
+    pub fn pop_last_queued(&mut self) -> Option<String> {
+        let item = self.queue.pop_back();
+        if self.queue.is_empty() {
+            self.interrupt_for_next = false;
+        }
+        item
+    }
+
+    /// Drop all queued prompts and return how many were removed.
+    pub fn clear_queue(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.clear();
+        self.interrupt_for_next = false;
+        n
+    }
+
+    fn dispatch_next(&mut self, auto_drain: bool) {
+        if !auto_drain || !self.can_prompt() {
+            return;
+        }
+        if let Some(text) = self.steer_fallback.pop_front() {
+            self.send_prompt_inner(text, false);
+            return;
+        }
+        if let Some(text) = self.queue.pop_front() {
+            self.send_prompt_inner(text, true);
+        }
     }
 
     /// Answer a pending permission request (`None` cancels the turn).
@@ -509,12 +677,15 @@ impl Session {
         }
     }
 
-    /// Interrupt the running turn.
+    /// Interrupt the running turn (explicit user cancel; pauses any queued
+    /// prompts instead of auto-dispatching them on cancellation).
     pub fn cancel(&mut self) {
-        if !matches!(
-            self.status,
-            Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
-        ) {
+        self.interrupt_for_next = false;
+        self.cancel_raw();
+    }
+
+    fn cancel_raw(&mut self) {
+        if !self.is_busy() {
             return;
         }
         // Any pending permission or question must be answered cancelled first.
@@ -556,19 +727,23 @@ impl Session {
     pub fn apply(&mut self, body: UiMsg) {
         match body {
             UiMsg::Closed(_) => {}
-            UiMsg::Ready(handle, models, effort, modes, commands, usage) => {
-                self.cancel = Some(handle);
+            UiMsg::Ready(info) => {
+                self.cancel = Some(info.cancel);
+                self.steer = Some(info.steer);
+                self.supports_steering = info.supports_steering;
+                self.embedded_context = info.embedded_context;
                 self.status = Status::Idle;
-                self.models = models;
+                self.models = info.models;
                 self.preferred_model = None;
-                self.effort = effort;
+                self.effort = info.effort;
                 self.preferred_effort = None;
-                self.modes = modes;
+                self.modes = info.modes;
                 self.preferred_mode = None;
-                self.commands = commands;
-                if let Some(u) = usage {
+                self.commands = info.commands;
+                if let Some(u) = info.usage {
                     self.usage.apply_update(u);
                 }
+                self.dispatch_next(true);
             }
             UiMsg::ModelFailed(e) => self
                 .entries
@@ -589,17 +764,23 @@ impl Session {
                 self.status = Status::AwaitingQuestion;
             }
             UiMsg::TurnDone(stop) => {
+                let interrupting = std::mem::take(&mut self.interrupt_for_next);
                 self.status = Status::Idle;
                 self.turn_started = None;
                 self.pending = None;
                 self.pending_question = None;
-                if stop != StopReason::EndTurn {
+                if stop != StopReason::EndTurn && !(stop == StopReason::Cancelled && interrupting) {
                     self.entries
                         .push(Entry::Notice(format!("stopped: {stop:?}")));
                 }
+                let auto_drain =
+                    stop == StopReason::EndTurn || (stop == StopReason::Cancelled && interrupting);
+                self.dispatch_next(auto_drain);
             }
             UiMsg::Error(e) => {
                 self.status = Status::Failed;
+                self.interrupt_for_next = false;
+                self.steer_fallback.clear();
                 self.turn_started = None;
                 self.pending = None;
                 self.pending_question = None;
@@ -732,6 +913,23 @@ impl Session {
             Event::CacheActivity { ttl } => {
                 self.usage.record_cache(ttl);
             }
+            Event::SteerPromptRequired(text) => {
+                if self.can_prompt() {
+                    self.send_prompt_inner(text, false);
+                } else {
+                    self.steer_fallback.push_back(text);
+                }
+            }
+            Event::SteerFailed { text, .. } => {
+                self.supports_steering = false;
+                if self.can_prompt() {
+                    self.send_prompt_inner(text, false);
+                } else {
+                    self.steer_fallback.push_back(text);
+                    self.interrupt_for_next = true;
+                    self.cancel_raw();
+                }
+            }
             Event::Other(_) => {}
         }
     }
@@ -804,14 +1002,17 @@ fn worker(
                 }
             }
         }
-        send(UiMsg::Ready(
-            client.cancel_handle(&sid),
-            client.models().clone(),
-            client.effort().clone(),
-            client.modes().clone(),
-            client.commands().to_vec(),
-            client.usage().cloned(),
-        ));
+        send(UiMsg::Ready(Box::new(ReadyInfo {
+            cancel: client.cancel_handle(&sid),
+            steer: client.steer_handle(&sid),
+            supports_steering: client.supports_steering(),
+            embedded_context: client.supports_embedded_context(),
+            models: client.models().clone(),
+            effort: client.effort().clone(),
+            modes: client.modes().clone(),
+            commands: client.commands().to_vec(),
+            usage: client.usage().cloned(),
+        })));
         loop {
             let _ = client.poll_updates(|e| send(UiMsg::Event(e)));
             let cmd = match cmd_rx.recv_timeout(Duration::from_millis(50)) {
@@ -1479,5 +1680,163 @@ mod tests {
                 by_model_switch: true,
             })
         );
+    }
+
+    #[test]
+    fn queue_drains_on_ready_and_fifo_across_turns() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Session::new(
+            0,
+            find("claude").unwrap(),
+            PathBuf::from("."),
+            cmd_tx,
+            perm_tx,
+            question_tx,
+        );
+        assert_eq!(s.status, Status::Starting);
+
+        // Queue two prompts before Ready arrives.
+        assert_eq!(s.queue_prompt("first".into()), SubmitOutcome::Queued);
+        assert_eq!(s.queue_prompt("second".into()), SubmitOutcome::Queued);
+        assert_eq!(s.queue.len(), 2);
+        assert!(s.entries.is_empty());
+
+        // Emulate Ready -> immediately dispatches "first".
+        let client = AcpClient::spawn("sh", &["-c", "sleep 5"], std::path::Path::new(".")).unwrap();
+        let cancel = client.cancel_handle("s1");
+        let steer = client.steer_handle("s1");
+        s.apply(UiMsg::Ready(Box::new(ReadyInfo {
+            cancel,
+            steer,
+            supports_steering: false,
+            embedded_context: false,
+            models: ModelState::default(),
+            effort: EffortState::default(),
+            modes: SessionModeState::default(),
+            commands: Vec::new(),
+            usage: None,
+        })));
+        drop(client);
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.entries, vec![Entry::User("first".into())]);
+        assert_eq!(s.queue, VecDeque::from(vec!["second".to_string()]));
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "first"));
+
+        // First turn finishes -> automatically dispatches "second".
+        s.apply(UiMsg::TurnDone(StopReason::EndTurn));
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(
+            s.entries,
+            vec![Entry::User("first".into()), Entry::User("second".into())]
+        );
+        assert!(s.queue.is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "second"));
+
+        // Second turn finishes -> becomes Idle.
+        s.apply(UiMsg::TurnDone(StopReason::EndTurn));
+        assert_eq!(s.status, Status::Idle);
+    }
+
+    #[test]
+    fn send_now_interrupts_and_prepends_while_manual_cancel_pauses_queue() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Session::new(
+            0,
+            find("codex").unwrap(),
+            PathBuf::from("."),
+            cmd_tx,
+            perm_tx,
+            question_tx,
+        );
+        s.status = Status::Idle;
+        assert_eq!(s.queue_prompt("t1".into()), SubmitOutcome::Sent);
+        let _ = cmd_rx.try_recv();
+
+        // Queue a follow-up, then send an urgent message immediately (no steering support).
+        assert_eq!(s.queue_prompt("later".into()), SubmitOutcome::Queued);
+        assert_eq!(s.send_now("urgent".into()), SubmitOutcome::Interrupting);
+        assert!(s.is_interrupting());
+        assert_eq!(
+            s.queue,
+            VecDeque::from(vec!["urgent".to_string(), "later".to_string()])
+        );
+
+        // Cancelled turn from interrupt-and-send suppresses `stopped: Cancelled` and runs "urgent".
+        s.apply(UiMsg::TurnDone(StopReason::Cancelled));
+        assert_eq!(s.status, Status::Running);
+        assert!(!s.is_interrupting());
+        assert_eq!(
+            s.entries,
+            vec![Entry::User("t1".into()), Entry::User("urgent".into())]
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "urgent"));
+
+        // Explicit manual cancel pauses the remaining queue instead of auto-dispatching.
+        s.cancel();
+        s.apply(UiMsg::TurnDone(StopReason::Cancelled));
+        assert_eq!(s.status, Status::Idle);
+        assert_eq!(s.queue, VecDeque::from(vec!["later".to_string()]));
+        assert!(matches!(s.entries.last(), Some(Entry::Notice(n)) if n.contains("Cancelled")));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Resuming dispatches the paused item.
+        assert_eq!(s.send_next_queued(), SubmitOutcome::Sent);
+        assert_eq!(s.status, Status::Running);
+        assert!(s.queue.is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "later"));
+    }
+
+    #[test]
+    fn steer_fallback_dispatches_without_duplicating_user_entry() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Session::new(
+            0,
+            find("claude").unwrap(),
+            PathBuf::from("."),
+            cmd_tx,
+            perm_tx,
+            question_tx,
+        );
+        s.status = Status::Idle;
+        s.send_prompt("t1".into());
+        let _ = cmd_rx.try_recv();
+
+        // Simulate a steered message already echoed, then SteerPromptRequired arrives before TurnDone.
+        s.entries.push(Entry::User("steered".into()));
+        s.apply(UiMsg::Event(Event::SteerPromptRequired("steered".into())));
+        s.apply(UiMsg::TurnDone(StopReason::EndTurn));
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(
+            s.entries,
+            vec![Entry::User("t1".into()), Entry::User("steered".into())]
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "steered"));
+
+        // SteerFailed disables steering, cancels, and dispatches on Cancelled without duplicate entry.
+        s.supports_steering = true;
+        s.entries.push(Entry::User("retry".into()));
+        s.apply(UiMsg::Event(Event::SteerFailed {
+            text: "retry".into(),
+            message: "unsupported".into(),
+        }));
+        assert!(!s.supports_steering());
+        assert!(s.is_interrupting());
+        s.apply(UiMsg::TurnDone(StopReason::Cancelled));
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(
+            s.entries,
+            vec![
+                Entry::User("t1".into()),
+                Entry::User("steered".into()),
+                Entry::User("retry".into()),
+            ]
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "retry"));
     }
 }

@@ -15,7 +15,7 @@ use crate::agent::{self, AgentSpec};
 use crate::editor::Editor;
 use crate::files::{self, FileMatch};
 use crate::selection::Selection;
-use crate::session::{Entry, Msg, Session, Status, UiMsg};
+use crate::session::{Entry, Msg, Session, Status, SubmitOutcome, UiMsg};
 use crate::store::Store;
 use crate::ui::{self, Region};
 use crate::worktree::Worktree;
@@ -598,12 +598,17 @@ impl App {
         };
         let background = idx != self.selected;
         let s = &mut self.sessions[idx];
+        let prev_status = s.status;
+        let agent = s.spec.id;
         s.apply(msg.body);
+        let auto_dispatched = (is_ready || is_turn_done || prev_status == Status::Idle)
+            && s.status == Status::Running;
+        let finished_idle = is_turn_done && s.status == Status::Idle;
         if is_turn_done && s.worktree.is_some() {
             s.refresh_worktree_state();
         }
-        if background && (is_turn_done || is_permission || is_question) {
-            if is_turn_done {
+        if background && (finished_idle || is_permission || is_question) {
+            if finished_idle {
                 s.attention = true;
             }
             self.pending_bell = true;
@@ -616,8 +621,11 @@ impl App {
         } else if !background && settled {
             self.question_draft = None;
         }
-        if settled {
+        if settled || auto_dispatched {
             self.persist(msg.session);
+        }
+        if auto_dispatched {
+            let _ = self.store.save_last_agent(agent);
         }
     }
 
@@ -919,7 +927,8 @@ impl App {
         {
             return;
         }
-        let region = ui::locate(area, self.input.line_count(), ev.column, ev.row);
+        let queue_rows = self.current().map_or(0, ui::queue_height);
+        let region = ui::locate(area, self.input.line_count(), queue_rows, ev.column, ev.row);
         match ev.kind {
             MouseEventKind::ScrollUp if region != Region::Other => self.scroll_up(3),
             MouseEventKind::ScrollDown if region != Region::Other => {
@@ -944,7 +953,7 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                 // Dragging past an edge scrolls, so a selection can grow
                 // beyond one screen.
-                let view = ui::transcript_area(area, self.input.line_count());
+                let view = ui::transcript_area(area, self.input.line_count(), queue_rows);
                 if ev.row < view.y {
                     self.scroll_up(1);
                 } else if ev.row >= view.bottom() {
@@ -983,7 +992,8 @@ impl App {
     /// Transcript content position under the mouse, clamping to the
     /// transcript area so drags past its edges keep extending the selection.
     fn content_pos(&self, area: Rect, ev: MouseEvent) -> Option<(usize, u16)> {
-        let view = ui::transcript_area(area, self.input.line_count());
+        let queue_rows = self.current().map_or(0, ui::queue_height);
+        let view = ui::transcript_area(area, self.input.line_count(), queue_rows);
         if view.height == 0 || view.width == 0 {
             return None;
         }
@@ -1432,6 +1442,12 @@ impl App {
                     return;
                 }
                 KeyCode::Up | KeyCode::Char('k') if self.input.cursor_pos().0 == 0 => {
+                    if self.input.is_empty()
+                        && self.history_nav.is_none()
+                        && self.pop_queued_to_input()
+                    {
+                        return;
+                    }
                     self.history_prev();
                     return;
                 }
@@ -1498,6 +1514,7 @@ impl App {
             KeyCode::Char('e') => self.open_effort(),
             KeyCode::Char('o') => self.open_session_mode(),
             KeyCode::Char('u') => self.open_usage(),
+            KeyCode::Char('x') => self.clear_queue(),
             KeyCode::Char('s') | KeyCode::Tab => self.open_switcher(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('t') => self.toggle_trace(),
@@ -1685,11 +1702,7 @@ impl App {
     /// Close the selected session, asking first if it is running or has history.
     fn request_close(&mut self) {
         let Some(s) = self.current() else { return };
-        let busy = matches!(
-            s.status,
-            Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
-        );
-        if busy || !s.entries.is_empty() {
+        if s.is_busy() || !s.entries.is_empty() || !s.queue.is_empty() {
             self.confirm = Some(Confirm::CloseSession);
         } else {
             self.close_selected();
@@ -1958,36 +1971,19 @@ impl App {
                 self.input.kill_line_back();
                 self.update_completions();
             }
+            KeyCode::Char('s') if ctrl => {
+                self.submit_input(true);
+            }
+            KeyCode::Char('x') if ctrl => {
+                if self.current().is_some_and(|s| !s.queue.is_empty()) {
+                    self.clear_queue();
+                }
+            }
+            KeyCode::Enter if ctrl => {
+                self.submit_input(true);
+            }
             KeyCode::Enter => {
-                let text = self.input.text().trim().to_string();
-                if text.is_empty() {
-                    return;
-                }
-                if self.slash_model(&text) || self.slash_effort(&text) || self.slash_mode(&text) {
-                    self.history_nav = None;
-                    self.input.clear();
-                    self.pastes.clear();
-                    self.clear_completions();
-                    return;
-                }
-                let text = self.expand_pastes(&text);
-                let mut sent = None;
-                if let Some(s) = self.current_mut() {
-                    if s.can_prompt() {
-                        s.send_prompt(text.clone());
-                        sent = Some((s.id, s.spec.id));
-                    }
-                }
-                if let Some((id, agent)) = sent {
-                    self.record_history(text);
-                    self.history_nav = None;
-                    self.input.clear();
-                    self.pastes.clear();
-                    self.clear_completions();
-                    self.scroll = 0;
-                    self.persist(id);
-                    let _ = self.store.save_last_agent(agent);
-                }
+                self.submit_input(false);
             }
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
@@ -2009,6 +2005,12 @@ impl App {
             }
             KeyCode::Up => {
                 if self.input.cursor_pos().0 == 0 {
+                    if self.input.is_empty()
+                        && self.history_nav.is_none()
+                        && self.pop_queued_to_input()
+                    {
+                        return;
+                    }
                     self.history_prev();
                 } else {
                     self.input.up();
@@ -2036,6 +2038,123 @@ impl App {
                 self.update_completions();
             }
             _ => {}
+        }
+    }
+
+    fn submit_input(&mut self, immediate: bool) {
+        let text = self.input.text().trim().to_string();
+        if text.is_empty() {
+            let can_resume = immediate
+                || self
+                    .current()
+                    .is_some_and(|s| s.can_prompt() && !s.queue.is_empty());
+            if !can_resume {
+                return;
+            }
+            let Some(s) = self.current_mut() else {
+                return;
+            };
+            if s.queue.is_empty() {
+                return;
+            }
+            let id = s.id;
+            let agent = s.spec.id;
+            let outcome = s.send_next_queued();
+            self.finish_submit(outcome, id, agent, None);
+            return;
+        }
+        if self.slash_model(&text) || self.slash_effort(&text) || self.slash_mode(&text) {
+            self.history_nav = None;
+            self.input.clear();
+            self.pastes.clear();
+            self.clear_completions();
+            return;
+        }
+        let text = self.expand_pastes(&text);
+        let Some(s) = self.current_mut() else {
+            return;
+        };
+        let id = s.id;
+        let agent = s.spec.id;
+        let outcome = if immediate {
+            s.send_now(text.clone())
+        } else {
+            s.queue_prompt(text.clone())
+        };
+        self.finish_submit(outcome, id, agent, Some(text));
+    }
+
+    fn finish_submit(
+        &mut self,
+        outcome: SubmitOutcome,
+        id: usize,
+        agent: &str,
+        submitted_text: Option<String>,
+    ) {
+        match outcome {
+            SubmitOutcome::Rejected => {
+                if self.current().is_some_and(|s| s.status == Status::Failed) {
+                    self.set_message("session failed; open a new session");
+                }
+                return;
+            }
+            SubmitOutcome::Sent => {
+                self.scroll = 0;
+                self.persist(id);
+                let _ = self.store.save_last_agent(agent);
+            }
+            SubmitOutcome::Steered => {
+                self.scroll = 0;
+                self.persist(id);
+                let _ = self.store.save_last_agent(agent);
+                self.set_message("sent immediately");
+            }
+            SubmitOutcome::Interrupting => {
+                self.scroll = 0;
+                self.set_message("interrupting turn to send immediately…");
+            }
+            SubmitOutcome::Queued => {
+                let n = self.current().map_or(1, |s| s.queue.len());
+                let msg = if self.current().is_some_and(|s| s.status == Status::Starting) {
+                    format!("queued ({n}) · will send when ready")
+                } else {
+                    format!("queued ({n}) · ^S send now · ↑ edit")
+                };
+                self.set_message(msg);
+            }
+        }
+        if let Some(text) = submitted_text {
+            self.record_history(text);
+            self.history_nav = None;
+            self.input.clear();
+            self.pastes.clear();
+            self.clear_completions();
+        }
+    }
+
+    fn pop_queued_to_input(&mut self) -> bool {
+        let popped = self.current_mut().and_then(Session::pop_last_queued);
+        let Some(text) = popped else {
+            return false;
+        };
+        let normal = self.mode == Mode::Normal;
+        self.pastes.clear();
+        self.clear_completions();
+        self.input.set_text_at(&text, usize::MAX, normal);
+        if !normal {
+            self.input.checkpoint();
+        }
+        self.set_message("editing queued message");
+        true
+    }
+
+    fn clear_queue(&mut self) {
+        let n = self.current_mut().map_or(0, Session::clear_queue);
+        if n == 0 {
+            self.set_message("no queued messages");
+        } else {
+            let noun = if n == 1 { "message" } else { "messages" };
+            self.set_message(format!("cleared {n} queued {noun}"));
         }
     }
 
@@ -4657,5 +4776,177 @@ mod tests {
         app.mode = Mode::Usage;
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn enter_queues_while_running_and_drains_without_premature_background_bell() {
+        let (mut app, _) = app_with_session();
+        let (mut bg, _) = Session::detached(1, agent::find("codex").unwrap());
+        bg.status = Status::Idle;
+        app.sessions.push(bg);
+        app.mode = Mode::Insert;
+
+        // Send first prompt on session 0 -> now Running.
+        for c in "first".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[0].status, Status::Running);
+        assert!(app.input.is_empty());
+
+        // While running, Enter queues follow-ups instead of doing nothing.
+        for c in "second".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input.is_empty());
+        assert_eq!(app.sessions[0].queue.len(), 1);
+        assert_eq!(app.sessions[0].queue[0], "second");
+
+        // Switch away so session 0 is in the background.
+        app.selected = 1;
+        app.pending_bell = false;
+
+        // First turn finishes -> auto-dispatches "second"; still busy so no attention/bell yet.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::TurnDone(crate::agent::acp::StopReason::EndTurn),
+        });
+        assert_eq!(app.sessions[0].status, Status::Running);
+        assert!(app.sessions[0].queue.is_empty());
+        assert!(!app.sessions[0].attention);
+        assert!(!app.pending_bell);
+        assert_eq!(
+            app.sessions[0].entries,
+            vec![Entry::User("first".into()), Entry::User("second".into())]
+        );
+
+        // Second turn finishes -> now truly Idle -> background attention + bell fire.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::TurnDone(crate::agent::acp::StopReason::EndTurn),
+        });
+        assert_eq!(app.sessions[0].status, Status::Idle);
+        assert!(app.sessions[0].attention);
+        assert!(app.pending_bell);
+    }
+
+    #[test]
+    fn ctrl_enter_and_ctrl_s_send_immediately_promote_and_resume_paused_queue() {
+        let (mut app, _) = app_with_session();
+        app.mode = Mode::Insert;
+        app.sessions[0].send_prompt("running".into());
+
+        // Queue one message with Enter, then send another immediately with Ctrl-Enter.
+        for c in "later".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        for c in "urgent".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(app.input.is_empty());
+        assert!(app.sessions[0].is_interrupting());
+        assert_eq!(app.sessions[0].queue[0], "urgent");
+        assert_eq!(app.sessions[0].queue[1], "later");
+
+        // Turn cancels -> "urgent" runs immediately without `stopped: Cancelled`.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::TurnDone(crate::agent::acp::StopReason::Cancelled),
+        });
+        assert_eq!(app.sessions[0].status, Status::Running);
+        assert_eq!(
+            app.sessions[0].entries,
+            vec![Entry::User("running".into()), Entry::User("urgent".into())]
+        );
+
+        // Manual Ctrl-C cancels and pauses the remaining "later" item.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::TurnDone(crate::agent::acp::StopReason::Cancelled),
+        });
+        assert_eq!(app.sessions[0].status, Status::Idle);
+        assert_eq!(app.sessions[0].queue.len(), 1);
+        assert_eq!(app.sessions[0].queue[0], "later");
+
+        // Pressing Enter on empty input resumes the paused queue.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[0].status, Status::Running);
+        assert!(app.sessions[0].queue.is_empty());
+        assert_eq!(
+            app.sessions[0].entries.last(),
+            Some(&Entry::User("later".into()))
+        );
+
+        // Queue another item and promote it immediately with Ctrl-s on empty input.
+        for c in "promote me".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.sessions[0].is_interrupting());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.sessions[0].is_interrupting());
+        assert_eq!(app.sessions[0].queue[0], "promote me");
+    }
+
+    #[test]
+    fn up_pops_queued_message_to_edit_and_ctrl_x_or_leader_x_clears_queue() {
+        let (mut app, _) = app_with_session();
+        app.mode = Mode::Insert;
+        app.sessions[0].send_prompt("running".into());
+
+        for msg in ["one", "two"] {
+            for c in msg.chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert_eq!(app.sessions[0].queue.len(), 2);
+
+        // Up on empty input pops the most recently queued message into the editor.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input.text(), "two");
+        assert_eq!(app.sessions[0].queue.len(), 1);
+        assert_eq!(app.sessions[0].queue[0], "one");
+
+        // Re-queue edited prompt, then clear with Ctrl-x.
+        app.handle_key(key(KeyCode::Char('!')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[0].queue.len(), 2);
+        assert_eq!(app.sessions[0].queue[1], "two!");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.sessions[0].queue.is_empty());
+        assert!(app.message().is_some_and(|m| m.contains("cleared 2")));
+
+        // `leader + x` when empty reports "no queued messages".
+        app.mode = Mode::Normal;
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.message(), Some("no queued messages"));
+    }
+
+    #[test]
+    fn local_slash_commands_are_not_queued_while_running() {
+        let (mut app, _) = app_with_session();
+        app.mode = Mode::Insert;
+        app.sessions[0]
+            .models
+            .available
+            .push(crate::agent::acp::ModelInfo {
+                id: "a".into(),
+                name: "Alpha".into(),
+            });
+        app.sessions[0].send_prompt("running".into());
+
+        for c in "/model a".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.sessions[0].queue.is_empty());
+        assert_eq!(app.message(), Some("change the model between turns"));
     }
 }
