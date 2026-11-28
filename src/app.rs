@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::agent::acp::{ElicitationRequest, ElicitationResponse, Event, FieldKind};
+use crate::agent::acp::{ElicitationRequest, ElicitationResponse, Event, FieldKind, QuestionField};
 use crate::agent::install::AgentStatus;
 use crate::agent::{self, AgentSpec};
 use crate::editor::Editor;
@@ -50,11 +50,68 @@ pub enum Confirm {
     Quit,
 }
 
+/// One visible form item in a question modal or CLI prompt, optionally folding
+/// an accompanying optional `<key>_custom` free-text field in as an inline
+/// "Other" option on its parent select field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionItem {
+    /// Index of the primary field in `ElicitationRequest::fields`.
+    pub field_idx: usize,
+    /// Optional index of the paired `<key>_custom` text field in `ElicitationRequest::fields`.
+    pub custom_idx: Option<usize>,
+}
+
+/// Fold optional `<key>_custom` free-text companion fields into their parent
+/// `SingleSelect` / `MultiSelect` field so callers can present them as an
+/// inline "Other" option while still replying with the original ACP wire keys.
+pub fn pair_question_fields(fields: &[QuestionField]) -> Vec<QuestionItem> {
+    let mut paired_custom = vec![false; fields.len()];
+    let mut custom_for: Vec<Option<usize>> = vec![None; fields.len()];
+
+    for (i, field) in fields.iter().enumerate() {
+        if !matches!(
+            field.kind,
+            FieldKind::SingleSelect { .. } | FieldKind::MultiSelect { .. }
+        ) {
+            continue;
+        }
+        let custom_key = format!("{}_custom", field.key);
+        if let Some(ci) = fields.iter().enumerate().position(|(j, cand)| {
+            j != i
+                && !paired_custom[j]
+                && cand.key == custom_key
+                && !cand.required
+                && matches!(cand.kind, FieldKind::Text { .. })
+        }) {
+            paired_custom[ci] = true;
+            custom_for[i] = Some(ci);
+        }
+    }
+
+    fields
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !paired_custom[*i])
+        .map(|(i, _)| QuestionItem {
+            field_idx: i,
+            custom_idx: custom_for[i],
+        })
+        .collect()
+}
+
 /// In-progress value for one field of an active interactive question modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldDraft {
-    Single(Option<usize>),
-    Multi(Vec<bool>),
+    Single {
+        selected: Option<usize>,
+        other_selected: bool,
+        other_text: String,
+    },
+    Multi {
+        checks: Vec<bool>,
+        other_checked: bool,
+        other_text: String,
+    },
     Text(String),
     Bool(bool),
 }
@@ -63,6 +120,8 @@ pub enum FieldDraft {
 #[derive(Debug, Clone)]
 pub struct QuestionDraft {
     pub session_id: usize,
+    pub raw_field_count: usize,
+    pub items: Vec<QuestionItem>,
     pub field_idx: usize,
     pub option_idx: usize,
     pub values: Vec<FieldDraft>,
@@ -71,39 +130,110 @@ pub struct QuestionDraft {
 
 impl QuestionDraft {
     pub fn from_request(session_id: usize, req: &ElicitationRequest) -> Self {
-        let values: Vec<FieldDraft> = req
-            .fields
+        let items = pair_question_fields(&req.fields);
+        let values: Vec<FieldDraft> = items
             .iter()
-            .map(|f| match &f.kind {
-                FieldKind::SingleSelect { options, default } => {
-                    let sel = default
-                        .as_deref()
-                        .and_then(|d| options.iter().position(|o| o.value == d));
-                    FieldDraft::Single(sel)
+            .map(|item| {
+                let f = &req.fields[item.field_idx];
+                let custom_default = item.custom_idx.and_then(|ci| match &req.fields[ci].kind {
+                    FieldKind::Text { default } => default.clone(),
+                    _ => None,
+                });
+                match &f.kind {
+                    FieldKind::SingleSelect { options, default } => {
+                        let selected = default
+                            .as_deref()
+                            .and_then(|d| options.iter().position(|o| o.value == d));
+                        let other_text = custom_default.unwrap_or_default();
+                        let other_selected = selected.is_none()
+                            && item.custom_idx.is_some()
+                            && !other_text.trim().is_empty();
+                        FieldDraft::Single {
+                            selected,
+                            other_selected,
+                            other_text,
+                        }
+                    }
+                    FieldKind::MultiSelect { options, default } => {
+                        let checks = options
+                            .iter()
+                            .map(|o| default.iter().any(|d| d == &o.value))
+                            .collect();
+                        let other_text = custom_default.unwrap_or_default();
+                        let other_checked =
+                            item.custom_idx.is_some() && !other_text.trim().is_empty();
+                        FieldDraft::Multi {
+                            checks,
+                            other_checked,
+                            other_text,
+                        }
+                    }
+                    FieldKind::Text { default } | FieldKind::Number { default, .. } => {
+                        FieldDraft::Text(default.clone().unwrap_or_default())
+                    }
+                    FieldKind::Bool { default } => FieldDraft::Bool(default.unwrap_or(false)),
                 }
-                FieldKind::MultiSelect { options, default } => {
-                    let checks = options
-                        .iter()
-                        .map(|o| default.iter().any(|d| d == &o.value))
-                        .collect();
-                    FieldDraft::Multi(checks)
-                }
-                FieldKind::Text { default } | FieldKind::Number { default, .. } => {
-                    FieldDraft::Text(default.clone().unwrap_or_default())
-                }
-                FieldKind::Bool { default } => FieldDraft::Bool(default.unwrap_or(false)),
             })
             .collect();
-        let option_idx = match values.first() {
-            Some(FieldDraft::Single(Some(i))) => *i,
-            _ => 0,
-        };
-        Self {
+        let mut draft = Self {
             session_id,
+            raw_field_count: req.fields.len(),
+            items,
             field_idx: 0,
-            option_idx,
+            option_idx: 0,
             values,
             error: None,
+        };
+        draft.option_idx = draft.default_option_idx(0, req);
+        draft
+    }
+
+    pub fn matches_request(&self, session_id: usize, req: &ElicitationRequest) -> bool {
+        self.session_id == session_id
+            && self.raw_field_count == req.fields.len()
+            && self.values.len() == self.items.len()
+            && self.items.iter().all(|item| {
+                item.field_idx < req.fields.len()
+                    && item.custom_idx.is_none_or(|ci| ci < req.fields.len())
+            })
+    }
+
+    /// Initial option cursor when focusing item `idx`.
+    fn default_option_idx(&self, idx: usize, req: &ElicitationRequest) -> usize {
+        let Some(item) = self.items.get(idx) else {
+            return 0;
+        };
+        match (self.values.get(idx), &req.fields[item.field_idx].kind) {
+            (
+                Some(FieldDraft::Single {
+                    selected: Some(i), ..
+                }),
+                _,
+            ) => *i,
+            (
+                Some(FieldDraft::Single {
+                    other_selected: true,
+                    ..
+                }),
+                FieldKind::SingleSelect { options, .. },
+            ) if item.custom_idx.is_some() => options.len(),
+            _ => 0,
+        }
+    }
+
+    /// True when the current focus sits on an inline "Other" option.
+    pub fn focused_on_other(&self, req: &ElicitationRequest) -> bool {
+        let Some(item) = self.items.get(self.field_idx) else {
+            return false;
+        };
+        if item.custom_idx.is_none() {
+            return false;
+        }
+        match &req.fields[item.field_idx].kind {
+            FieldKind::SingleSelect { options, .. } | FieldKind::MultiSelect { options, .. } => {
+                self.option_idx == options.len()
+            }
+            _ => false,
         }
     }
 }
@@ -853,18 +983,45 @@ impl App {
     /// `PASTE_COLLAPSE_LINES` lines or `PASTE_COLLAPSE_CHARS` chars show as
     /// `[Pasted text #1 +12 lines]` and are expanded when the prompt is sent.
     pub fn handle_paste(&mut self, text: &str) {
-        if self.current().is_some_and(|s| s.pending_question.is_some()) {
+        if let Some(req) = self.current().and_then(|s| s.pending_question.clone()) {
             self.sync_question_draft();
             if let Some(draft) = self.question_draft.as_mut() {
-                if let Some(FieldDraft::Text(buf)) = draft.values.get_mut(draft.field_idx) {
-                    let clean: String = text
-                        .replace("\r\n", " ")
-                        .replace(['\r', '\n', '\t'], " ")
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    buf.push_str(&clean);
-                    draft.error = None;
+                let on_other = draft.focused_on_other(&req);
+                let clean: String = text
+                    .replace("\r\n", " ")
+                    .replace(['\r', '\n', '\t'], " ")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                match draft.values.get_mut(draft.field_idx) {
+                    Some(FieldDraft::Text(buf)) => {
+                        buf.push_str(&clean);
+                        draft.error = None;
+                    }
+                    Some(FieldDraft::Single {
+                        selected,
+                        other_selected,
+                        other_text,
+                    }) if on_other => {
+                        other_text.push_str(&clean);
+                        if !clean.is_empty() {
+                            *other_selected = true;
+                            *selected = None;
+                        }
+                        draft.error = None;
+                    }
+                    Some(FieldDraft::Multi {
+                        other_checked,
+                        other_text,
+                        ..
+                    }) if on_other => {
+                        other_text.push_str(&clean);
+                        if !clean.is_empty() {
+                            *other_checked = true;
+                        }
+                        draft.error = None;
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -1044,7 +1201,7 @@ impl App {
         let matches = self
             .question_draft
             .as_ref()
-            .is_some_and(|d| d.session_id == s.id && d.values.len() == req.fields.len());
+            .is_some_and(|d| d.matches_request(s.id, req));
         if !matches {
             self.question_draft = Some(QuestionDraft::from_request(s.id, req));
         }
@@ -1067,7 +1224,12 @@ impl App {
             self.submit_question(&req);
             return;
         }
-        if req.fields.is_empty() {
+
+        let Some(draft) = self.question_draft.as_mut() else {
+            return;
+        };
+        let n_items = draft.items.len();
+        if n_items == 0 {
             match key.code {
                 KeyCode::Enter => self.submit_question(&req),
                 KeyCode::Char('d') if !ctrl => {
@@ -1081,32 +1243,24 @@ impl App {
             return;
         }
 
-        let n_fields = req.fields.len();
-        let Some(draft) = self.question_draft.as_mut() else {
-            return;
-        };
-        let fi = draft.field_idx.min(n_fields - 1);
+        let fi = draft.field_idx.min(n_items - 1);
         draft.field_idx = fi;
-        let kind = &req.fields[fi].kind;
+        let item = draft.items[fi].clone();
+        let kind = &req.fields[item.field_idx].kind;
+        let has_other = item.custom_idx.is_some();
 
         match key.code {
             KeyCode::Tab => {
-                let next = (fi + 1) % n_fields;
+                let next = (fi + 1) % n_items;
                 draft.field_idx = next;
-                draft.option_idx = match draft.values.get(next) {
-                    Some(FieldDraft::Single(Some(i))) => *i,
-                    _ => 0,
-                };
+                draft.option_idx = draft.default_option_idx(next, &req);
                 draft.error = None;
                 return;
             }
             KeyCode::BackTab => {
-                let prev = (fi + n_fields - 1) % n_fields;
+                let prev = (fi + n_items - 1) % n_items;
                 draft.field_idx = prev;
-                draft.option_idx = match draft.values.get(prev) {
-                    Some(FieldDraft::Single(Some(i))) => *i,
-                    _ => 0,
-                };
+                draft.option_idx = draft.default_option_idx(prev, &req);
                 draft.error = None;
                 return;
             }
@@ -1114,113 +1268,303 @@ impl App {
         }
 
         match kind {
-            FieldKind::SingleSelect { options, .. } => match key.code {
-                KeyCode::Down | KeyCode::Char('j') if !ctrl && !options.is_empty() => {
-                    draft.option_idx = (draft.option_idx + 1) % options.len();
-                }
-                KeyCode::Up | KeyCode::Char('k') if !ctrl && !options.is_empty() => {
-                    draft.option_idx = (draft.option_idx + options.len() - 1) % options.len();
-                }
-                KeyCode::Char(' ') if !ctrl && !options.is_empty() => {
-                    if let Some(FieldDraft::Single(sel)) = draft.values.get_mut(fi) {
-                        *sel = if *sel == Some(draft.option_idx) {
-                            None
-                        } else {
-                            Some(draft.option_idx)
-                        };
-                        draft.error = None;
+            FieldKind::SingleSelect { options, .. } => {
+                let n_opts = options.len();
+                let total_opts = n_opts + usize::from(has_other);
+                let on_other = has_other && draft.option_idx == n_opts;
+                if on_other {
+                    match key.code {
+                        KeyCode::Down if !ctrl && total_opts > 0 => {
+                            draft.option_idx = (draft.option_idx + 1) % total_opts;
+                        }
+                        KeyCode::Up if !ctrl && total_opts > 0 => {
+                            draft.option_idx = (draft.option_idx + total_opts - 1) % total_opts;
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(FieldDraft::Single {
+                                other_selected,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.pop();
+                                if other_text.is_empty() {
+                                    *other_selected = false;
+                                }
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char('u') if ctrl => {
+                            if let Some(FieldDraft::Single {
+                                other_selected,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.clear();
+                                *other_selected = false;
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char(' ') if !ctrl => {
+                            if let Some(FieldDraft::Single {
+                                selected,
+                                other_selected,
+                                other_text,
+                            }) = draft.values.get_mut(fi)
+                            {
+                                if !*other_selected {
+                                    *other_selected = true;
+                                    *selected = None;
+                                } else if other_text.is_empty() {
+                                    *other_selected = false;
+                                } else {
+                                    other_text.push(' ');
+                                }
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char(c) if !ctrl => {
+                            if let Some(FieldDraft::Single {
+                                selected,
+                                other_selected,
+                                other_text,
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.push(c);
+                                *other_selected = true;
+                                *selected = None;
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if fi + 1 < n_items {
+                                draft.field_idx = fi + 1;
+                                draft.option_idx = draft.default_option_idx(fi + 1, &req);
+                                draft.error = None;
+                            } else {
+                                self.submit_question(&req);
+                            }
+                        }
+                        _ => {}
                     }
+                    return;
                 }
-                KeyCode::Char('d') if !ctrl => {
-                    if let Some(s) = self.current_mut() {
-                        s.answer_question(ElicitationResponse::Decline);
+
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && total_opts > 0 => {
+                        draft.option_idx = (draft.option_idx + 1) % total_opts;
                     }
-                    self.question_draft = None;
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    if let Some(idx) = c
-                        .to_digit(10)
-                        .and_then(|n| (n as usize).checked_sub(1))
-                        .filter(|&i| i < options.len())
-                    {
-                        draft.option_idx = idx;
-                        if let Some(FieldDraft::Single(sel)) = draft.values.get_mut(fi) {
-                            *sel = Some(idx);
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && total_opts > 0 => {
+                        draft.option_idx = (draft.option_idx + total_opts - 1) % total_opts;
+                    }
+                    KeyCode::Char(' ') if !ctrl && !options.is_empty() => {
+                        if let Some(FieldDraft::Single {
+                            selected,
+                            other_selected,
+                            ..
+                        }) = draft.values.get_mut(fi)
+                        {
+                            *selected = if *selected == Some(draft.option_idx) {
+                                None
+                            } else {
+                                Some(draft.option_idx)
+                            };
+                            *other_selected = false;
                             draft.error = None;
                         }
                     }
-                }
-                KeyCode::Enter => {
-                    if !options.is_empty() {
-                        if let Some(FieldDraft::Single(sel)) = draft.values.get_mut(fi) {
-                            if sel.is_none() {
-                                *sel = Some(draft.option_idx.min(options.len() - 1));
+                    KeyCode::Char('d') if !ctrl => {
+                        if let Some(s) = self.current_mut() {
+                            s.answer_question(ElicitationResponse::Decline);
+                        }
+                        self.question_draft = None;
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Some(idx) = c
+                            .to_digit(10)
+                            .and_then(|n| (n as usize).checked_sub(1))
+                            .filter(|&i| i < total_opts)
+                        {
+                            draft.option_idx = idx;
+                            if let Some(FieldDraft::Single {
+                                selected,
+                                other_selected,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                if idx == n_opts {
+                                    *selected = None;
+                                    *other_selected = true;
+                                } else {
+                                    *selected = Some(idx);
+                                    *other_selected = false;
+                                }
+                                draft.error = None;
                             }
                         }
                     }
-                    if let Some(next) = next_primary_field(&req, fi) {
-                        draft.field_idx = next;
-                        draft.option_idx = match draft.values.get(next) {
-                            Some(FieldDraft::Single(Some(i))) => *i,
-                            _ => 0,
-                        };
-                        draft.error = None;
-                    } else {
-                        self.submit_question(&req);
-                    }
-                }
-                _ => {}
-            },
-            FieldKind::MultiSelect { options, .. } => match key.code {
-                KeyCode::Down | KeyCode::Char('j') if !ctrl && !options.is_empty() => {
-                    draft.option_idx = (draft.option_idx + 1) % options.len();
-                }
-                KeyCode::Up | KeyCode::Char('k') if !ctrl && !options.is_empty() => {
-                    draft.option_idx = (draft.option_idx + options.len() - 1) % options.len();
-                }
-                KeyCode::Char(' ') if !ctrl && !options.is_empty() => {
-                    if let Some(FieldDraft::Multi(checks)) = draft.values.get_mut(fi) {
-                        if let Some(slot) = checks.get_mut(draft.option_idx) {
-                            *slot = !*slot;
+                    KeyCode::Enter => {
+                        if !options.is_empty() {
+                            if let Some(FieldDraft::Single {
+                                selected,
+                                other_selected,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                if selected.is_none() && !*other_selected {
+                                    *selected = Some(draft.option_idx.min(options.len() - 1));
+                                }
+                            }
+                        }
+                        if fi + 1 < n_items {
+                            draft.field_idx = fi + 1;
+                            draft.option_idx = draft.default_option_idx(fi + 1, &req);
                             draft.error = None;
+                        } else {
+                            self.submit_question(&req);
                         }
                     }
+                    _ => {}
                 }
-                KeyCode::Char('d') if !ctrl => {
-                    if let Some(s) = self.current_mut() {
-                        s.answer_question(ElicitationResponse::Decline);
+            }
+            FieldKind::MultiSelect { options, .. } => {
+                let n_opts = options.len();
+                let total_opts = n_opts + usize::from(has_other);
+                let on_other = has_other && draft.option_idx == n_opts;
+                if on_other {
+                    match key.code {
+                        KeyCode::Down if !ctrl && total_opts > 0 => {
+                            draft.option_idx = (draft.option_idx + 1) % total_opts;
+                        }
+                        KeyCode::Up if !ctrl && total_opts > 0 => {
+                            draft.option_idx = (draft.option_idx + total_opts - 1) % total_opts;
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(FieldDraft::Multi {
+                                other_checked,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.pop();
+                                if other_text.is_empty() {
+                                    *other_checked = false;
+                                }
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char('u') if ctrl => {
+                            if let Some(FieldDraft::Multi {
+                                other_checked,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.clear();
+                                *other_checked = false;
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char(' ') if !ctrl => {
+                            if let Some(FieldDraft::Multi {
+                                other_checked,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                if !*other_checked {
+                                    *other_checked = true;
+                                } else if other_text.is_empty() {
+                                    *other_checked = false;
+                                } else {
+                                    other_text.push(' ');
+                                }
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Char(c) if !ctrl => {
+                            if let Some(FieldDraft::Multi {
+                                other_checked,
+                                other_text,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                other_text.push(c);
+                                *other_checked = true;
+                                draft.error = None;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if fi + 1 < n_items {
+                                draft.field_idx = fi + 1;
+                                draft.option_idx = draft.default_option_idx(fi + 1, &req);
+                                draft.error = None;
+                            } else {
+                                self.submit_question(&req);
+                            }
+                        }
+                        _ => {}
                     }
-                    self.question_draft = None;
+                    return;
                 }
-                KeyCode::Char(c) if !ctrl => {
-                    if let Some(idx) = c
-                        .to_digit(10)
-                        .and_then(|n| (n as usize).checked_sub(1))
-                        .filter(|&i| i < options.len())
-                    {
-                        draft.option_idx = idx;
-                        if let Some(FieldDraft::Multi(checks)) = draft.values.get_mut(fi) {
-                            if let Some(slot) = checks.get_mut(idx) {
+
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && total_opts > 0 => {
+                        draft.option_idx = (draft.option_idx + 1) % total_opts;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && total_opts > 0 => {
+                        draft.option_idx = (draft.option_idx + total_opts - 1) % total_opts;
+                    }
+                    KeyCode::Char(' ') if !ctrl && !options.is_empty() => {
+                        if let Some(FieldDraft::Multi { checks, .. }) = draft.values.get_mut(fi) {
+                            if let Some(slot) = checks.get_mut(draft.option_idx) {
                                 *slot = !*slot;
                                 draft.error = None;
                             }
                         }
                     }
-                }
-                KeyCode::Enter => {
-                    if let Some(next) = next_primary_field(&req, fi) {
-                        draft.field_idx = next;
-                        draft.option_idx = match draft.values.get(next) {
-                            Some(FieldDraft::Single(Some(i))) => *i,
-                            _ => 0,
-                        };
-                        draft.error = None;
-                    } else {
-                        self.submit_question(&req);
+                    KeyCode::Char('d') if !ctrl => {
+                        if let Some(s) = self.current_mut() {
+                            s.answer_question(ElicitationResponse::Decline);
+                        }
+                        self.question_draft = None;
                     }
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Some(idx) = c
+                            .to_digit(10)
+                            .and_then(|n| (n as usize).checked_sub(1))
+                            .filter(|&i| i < total_opts)
+                        {
+                            draft.option_idx = idx;
+                            if let Some(FieldDraft::Multi {
+                                checks,
+                                other_checked,
+                                ..
+                            }) = draft.values.get_mut(fi)
+                            {
+                                if idx == n_opts {
+                                    *other_checked = true;
+                                    draft.error = None;
+                                } else if let Some(slot) = checks.get_mut(idx) {
+                                    *slot = !*slot;
+                                    draft.error = None;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if fi + 1 < n_items {
+                            draft.field_idx = fi + 1;
+                            draft.option_idx = draft.default_option_idx(fi + 1, &req);
+                            draft.error = None;
+                        } else {
+                            self.submit_question(&req);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             FieldKind::Bool { .. } => match key.code {
                 KeyCode::Char(' ') if !ctrl => {
                     if let Some(FieldDraft::Bool(b)) = draft.values.get_mut(fi) {
@@ -1247,9 +1591,9 @@ impl App {
                     self.question_draft = None;
                 }
                 KeyCode::Enter => {
-                    if let Some(next) = next_primary_field(&req, fi) {
-                        draft.field_idx = next;
-                        draft.option_idx = 0;
+                    if fi + 1 < n_items {
+                        draft.field_idx = fi + 1;
+                        draft.option_idx = draft.default_option_idx(fi + 1, &req);
                         draft.error = None;
                     } else {
                         self.submit_question(&req);
@@ -1277,12 +1621,9 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(next) = next_primary_field(&req, fi) {
-                        draft.field_idx = next;
-                        draft.option_idx = match draft.values.get(next) {
-                            Some(FieldDraft::Single(Some(i))) => *i,
-                            _ => 0,
-                        };
+                    if fi + 1 < n_items {
+                        draft.field_idx = fi + 1;
+                        draft.option_idx = draft.default_option_idx(fi + 1, &req);
                         draft.error = None;
                     } else {
                         self.submit_question(&req);
@@ -1298,11 +1639,34 @@ impl App {
             return;
         };
         let mut content = serde_json::Map::new();
-        for (i, field) in req.fields.iter().enumerate() {
+        for (i, item) in draft.items.iter().enumerate() {
+            let field = &req.fields[item.field_idx];
             let label = field.title.as_deref().unwrap_or(&field.key);
             match (&field.kind, draft.values.get(i)) {
-                (FieldKind::SingleSelect { options, .. }, Some(FieldDraft::Single(sel))) => {
-                    if let Some(opt) = sel.and_then(|idx| options.get(idx)) {
+                (
+                    FieldKind::SingleSelect { options, .. },
+                    Some(FieldDraft::Single {
+                        selected,
+                        other_selected,
+                        other_text,
+                    }),
+                ) => {
+                    if *other_selected {
+                        let trimmed = other_text.trim();
+                        if let Some(ci) = item.custom_idx {
+                            if !trimmed.is_empty() {
+                                content.insert(
+                                    req.fields[ci].key.clone(),
+                                    serde_json::Value::String(trimmed.to_string()),
+                                );
+                            } else if field.required {
+                                draft.field_idx = i;
+                                draft.option_idx = options.len();
+                                draft.error = Some(format!("{label} is required"));
+                                return;
+                            }
+                        }
+                    } else if let Some(opt) = selected.and_then(|idx| options.get(idx)) {
                         content.insert(
                             field.key.clone(),
                             serde_json::Value::String(opt.value.clone()),
@@ -1313,16 +1677,40 @@ impl App {
                         return;
                     }
                 }
-                (FieldKind::MultiSelect { options, .. }, Some(FieldDraft::Multi(checks))) => {
+                (
+                    FieldKind::MultiSelect { options, .. },
+                    Some(FieldDraft::Multi {
+                        checks,
+                        other_checked,
+                        other_text,
+                    }),
+                ) => {
                     let chosen: Vec<serde_json::Value> = options
                         .iter()
                         .zip(checks.iter())
                         .filter(|(_, &on)| on)
                         .map(|(o, _)| serde_json::Value::String(o.value.clone()))
                         .collect();
+                    let custom_trimmed = if *other_checked {
+                        other_text.trim()
+                    } else {
+                        ""
+                    };
                     if !chosen.is_empty() {
                         content.insert(field.key.clone(), serde_json::Value::Array(chosen));
-                    } else if field.required {
+                    }
+                    if !custom_trimmed.is_empty() {
+                        if let Some(ci) = item.custom_idx {
+                            content.insert(
+                                req.fields[ci].key.clone(),
+                                serde_json::Value::String(custom_trimmed.to_string()),
+                            );
+                        }
+                    }
+                    if !content.contains_key(&field.key)
+                        && custom_trimmed.is_empty()
+                        && field.required
+                    {
                         draft.field_idx = i;
                         draft.error = Some(format!("{label} requires at least one choice"));
                         return;
@@ -1384,17 +1772,6 @@ impl App {
         }
         self.question_draft = None;
     }
-}
-
-/// Next field after `current` that should be visited on `Enter`. Skips optional
-/// `*_custom` companion boxes (like `claude-agent-acp`'s per-question "Other"
-/// field) so single-question forms submit on one `Enter`; users can still reach
-/// any companion field with `Tab`.
-fn next_primary_field(req: &ElicitationRequest, current: usize) -> Option<usize> {
-    ((current + 1)..req.fields.len()).find(|&i| {
-        let f = &req.fields[i];
-        !f.key.ends_with("_custom") || f.required
-    })
 }
 
 impl App {
@@ -4250,6 +4627,13 @@ mod tests {
                         default: vec![],
                     },
                 },
+                QuestionField {
+                    key: "question_1_custom".into(),
+                    title: Some("Other".into()),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::Text { default: None },
+                },
             ],
         };
 
@@ -4258,32 +4642,158 @@ mod tests {
             body: UiMsg::Question(req.clone()),
         });
         assert_eq!(app.sessions[0].status, Status::AwaitingQuestion);
+        assert_eq!(app.question_draft.as_ref().unwrap().items.len(), 2);
 
-        // Move to Postgres, Tab to Other and add a note, Tab to Features, toggle both, Enter submits.
+        // Pick Postgres (`2`), Tab jumps directly to Features (skipping folded Other),
+        // toggle both presets, jump to inline Other (`3`) and add a custom feature, Enter submits.
         app.handle_key(key(KeyCode::Char('2')));
-        app.handle_key(key(KeyCode::Tab));
-        type_keys(&mut app, "v16");
         app.handle_key(key(KeyCode::Tab));
         app.handle_key(key(KeyCode::Char(' ')));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('3')));
+        type_keys(&mut app, "dark mode jkd");
         app.handle_key(key(KeyCode::Enter));
 
         match q_rx.try_recv().unwrap() {
             ElicitationResponse::Accept(map) => {
                 assert_eq!(map.get("question_0"), Some(&serde_json::json!("Postgres")));
-                assert_eq!(
-                    map.get("question_0_custom"),
-                    Some(&serde_json::json!("v16"))
-                );
+                assert!(!map.contains_key("question_0_custom"));
                 assert_eq!(
                     map.get("question_1"),
                     Some(&serde_json::json!(["TLS", "Metrics"]))
+                );
+                assert_eq!(
+                    map.get("question_1_custom"),
+                    Some(&serde_json::json!("dark mode jkd"))
                 );
             }
             other => panic!("expected Accept, got {other:?}"),
         }
         assert_eq!(app.sessions[0].status, Status::Running);
+
+        // Selecting inline Other on SingleSelect clears any preset pick and sends only `*_custom`.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::Question(req.clone()),
+        });
+        app.handle_key(key(KeyCode::Char('1'))); // SQLite
+        app.handle_key(key(KeyCode::Char('3'))); // jump to inline Other
+        type_keys(&mut app, "DuckDB 1.2");
+        app.handle_key(key(KeyCode::Enter)); // advance to Features
+        app.handle_key(key(KeyCode::Enter)); // submit
+        match q_rx.try_recv().unwrap() {
+            ElicitationResponse::Accept(map) => {
+                assert!(!map.contains_key("question_0"));
+                assert_eq!(
+                    map.get("question_0_custom"),
+                    Some(&serde_json::json!("DuckDB 1.2"))
+                );
+            }
+            other => panic!("expected Accept, got {other:?}"),
+        }
+
+        // Typing into Other, then arrowing up to pick a preset sends only the preset.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::Question(req.clone()),
+        });
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_paste("ClickHouse\nv24");
+        app.handle_key(key(KeyCode::Up)); // Postgres
+        app.handle_key(key(KeyCode::Char(' '))); // select Postgres
+        app.handle_key(key(KeyCode::Enter)); // advance to Features
+        app.handle_key(key(KeyCode::Enter)); // submit
+        match q_rx.try_recv().unwrap() {
+            ElicitationResponse::Accept(map) => {
+                assert_eq!(map.get("question_0"), Some(&serde_json::json!("Postgres")));
+                assert!(!map.contains_key("question_0_custom"));
+            }
+            other => panic!("expected Accept, got {other:?}"),
+        }
+
+        // Required MultiSelect accepts a custom inline Other answer without preset checks.
+        app.handle_msg(Msg {
+            session: 0,
+            body: UiMsg::Question(ElicitationRequest {
+                message: "Pick tags".into(),
+                fields: vec![
+                    QuestionField {
+                        key: "tags".into(),
+                        title: Some("Tags".into()),
+                        description: None,
+                        required: true,
+                        kind: FieldKind::MultiSelect {
+                            options: vec![QuestionOption {
+                                value: "a".into(),
+                                label: "A".into(),
+                                description: None,
+                            }],
+                            default: vec![],
+                        },
+                    },
+                    QuestionField {
+                        key: "tags_custom".into(),
+                        title: Some("Other".into()),
+                        description: None,
+                        required: false,
+                        kind: FieldKind::Text { default: None },
+                    },
+                ],
+            }),
+        });
+        app.handle_key(key(KeyCode::Down)); // Other
+        app.handle_key(key(KeyCode::Enter)); // empty -> rejected
+        assert!(app.question_draft.as_ref().unwrap().error.is_some());
+        assert!(q_rx.try_recv().is_err());
+        type_keys(&mut app, "custom tag");
+        app.handle_key(key(KeyCode::Enter));
+        match q_rx.try_recv().unwrap() {
+            ElicitationResponse::Accept(map) => {
+                assert!(!map.contains_key("tags"));
+                assert_eq!(
+                    map.get("tags_custom"),
+                    Some(&serde_json::json!("custom tag"))
+                );
+            }
+            other => panic!("expected Accept, got {other:?}"),
+        }
+
+        // Unpaired `*_custom` and required `*_custom` stay standalone fields.
+        let standalone_req = ElicitationRequest {
+            message: "Custom fields".into(),
+            fields: vec![
+                QuestionField {
+                    key: "orphan_custom".into(),
+                    title: Some("Orphan".into()),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::Text { default: None },
+                },
+                QuestionField {
+                    key: "q".into(),
+                    title: Some("Pick".into()),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::SingleSelect {
+                        options: vec![QuestionOption {
+                            value: "x".into(),
+                            label: "X".into(),
+                            description: None,
+                        }],
+                        default: None,
+                    },
+                },
+                QuestionField {
+                    key: "q_custom".into(),
+                    title: Some("Required note".into()),
+                    description: None,
+                    required: true,
+                    kind: FieldKind::Text { default: None },
+                },
+            ],
+        };
+        assert_eq!(pair_question_fields(&standalone_req.fields).len(), 3);
 
         // Required integer field rejects invalid input and stays open until valid.
         app.handle_msg(Msg {

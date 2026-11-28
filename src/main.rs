@@ -196,7 +196,9 @@ fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Resu
         |req| {
             eprintln!("\nquestion: {}", req.message);
             let mut content = serde_json::Map::new();
-            for field in &req.fields {
+            for item in app::pair_question_fields(&req.fields) {
+                let field = &req.fields[item.field_idx];
+                let custom = item.custom_idx.map(|ci| &req.fields[ci]);
                 if let Some(t) = &field.title {
                     eprintln!("  {t}");
                 }
@@ -207,6 +209,10 @@ fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Resu
                     FieldKind::SingleSelect { options, .. } => {
                         for (i, o) in options.iter().enumerate() {
                             eprintln!("    {}) {}", i + 1, o.label);
+                        }
+                        if let Some(c) = custom {
+                            let label = c.title.as_deref().unwrap_or("Other");
+                            eprintln!("    {}) {label}", options.len() + 1);
                         }
                         eprint!("  choice (empty = skip): ");
                         let mut line = String::new();
@@ -219,6 +225,20 @@ fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Resu
                                     field.key.clone(),
                                     serde_json::Value::String(opt.value.clone()),
                                 );
+                            } else if let Some(c) = custom.filter(|_| n == options.len() + 1) {
+                                let label = c.title.as_deref().unwrap_or("Other");
+                                eprint!("  {label}: ");
+                                let mut custom_line = String::new();
+                                if std::io::stdin().read_line(&mut custom_line).is_err() {
+                                    return ElicitationResponse::Cancel;
+                                }
+                                let trimmed = custom_line.trim();
+                                if !trimmed.is_empty() {
+                                    content.insert(
+                                        c.key.clone(),
+                                        serde_json::Value::String(trimmed.to_string()),
+                                    );
+                                }
                             }
                         }
                     }
@@ -226,19 +246,41 @@ fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Resu
                         for (i, o) in options.iter().enumerate() {
                             eprintln!("    {}) {}", i + 1, o.label);
                         }
+                        if let Some(c) = custom {
+                            let label = c.title.as_deref().unwrap_or("Other");
+                            eprintln!("    {}) {label}", options.len() + 1);
+                        }
                         eprint!("  choices (comma-separated numbers, empty = skip): ");
                         let mut line = String::new();
                         if std::io::stdin().read_line(&mut line).is_err() {
                             return ElicitationResponse::Cancel;
                         }
-                        let picked: Vec<serde_json::Value> = line
+                        let nums: Vec<usize> = line
                             .split(',')
                             .filter_map(|p| p.trim().parse::<usize>().ok())
+                            .collect();
+                        let picked: Vec<serde_json::Value> = nums
+                            .iter()
                             .filter_map(|n| n.checked_sub(1).and_then(|i| options.get(i)))
                             .map(|o| serde_json::Value::String(o.value.clone()))
                             .collect();
                         if !picked.is_empty() {
                             content.insert(field.key.clone(), serde_json::Value::Array(picked));
+                        }
+                        if let Some(c) = custom.filter(|_| nums.contains(&(options.len() + 1))) {
+                            let label = c.title.as_deref().unwrap_or("Other");
+                            eprint!("  {label}: ");
+                            let mut custom_line = String::new();
+                            if std::io::stdin().read_line(&mut custom_line).is_err() {
+                                return ElicitationResponse::Cancel;
+                            }
+                            let trimmed = custom_line.trim();
+                            if !trimmed.is_empty() {
+                                content.insert(
+                                    c.key.clone(),
+                                    serde_json::Value::String(trimmed.to_string()),
+                                );
+                            }
                         }
                     }
                     FieldKind::Bool { .. } => {

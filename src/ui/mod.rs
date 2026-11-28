@@ -3492,10 +3492,84 @@ fn push_question_option_lines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_inline_other_option(
+    lines: &mut Vec<Line<'static>>,
+    gutter: &Span<'static>,
+    mark: &'static str,
+    mark_style: Style,
+    num: &str,
+    label: &str,
+    text: &str,
+    picked: bool,
+    focused: bool,
+    body_w: usize,
+) -> Option<(usize, u16)> {
+    let placeholder = if focused || !text.is_empty() {
+        None
+    } else {
+        Some("type custom answer…")
+    };
+    push_question_option_lines(
+        lines,
+        gutter,
+        mark,
+        mark_style,
+        num,
+        label,
+        placeholder,
+        focused,
+        body_w,
+    );
+    if !focused && text.is_empty() {
+        return None;
+    }
+    let prefix_w = str_width(mark) + str_width(num);
+    let indent = " ".repeat(prefix_w);
+    let text_w = body_w.saturating_sub(prefix_w + 2).max(1);
+    let prompt_style = if focused {
+        Style::new().fg(ACCENT)
+    } else {
+        DIM
+    };
+    let text_style = if focused || picked { Style::new() } else { DIM };
+    let wrapped = wrap_input(text, text_w);
+    let mut last_w = 0;
+    for (i, part) in wrapped.into_iter().enumerate() {
+        last_w = str_width(&part);
+        let lead = if i == 0 {
+            Span::styled("› ", prompt_style)
+        } else {
+            Span::raw("  ")
+        };
+        lines.push(Line::from(vec![
+            gutter.clone(),
+            Span::raw(indent.clone()),
+            lead,
+            Span::styled(part, text_style),
+        ]));
+    }
+    if focused {
+        let base_col = (4 + prefix_w) as u16;
+        if last_w >= text_w {
+            lines.push(Line::from(vec![
+                gutter.clone(),
+                Span::raw(indent),
+                Span::raw("  "),
+            ]));
+            Some((lines.len() - 1, base_col))
+        } else {
+            Some((lines.len() - 1, base_col + last_w as u16))
+        }
+    } else {
+        None
+    }
+}
+
 fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationRequest) {
     let fallback;
     let draft = match &app.question_draft {
-        Some(d) if d.session_id == s.id && d.values.len() == req.fields.len() => d,
+        Some(d) if d.matches_request(s.id, req) => d,
         _ => {
             fallback = QuestionDraft::from_request(s.id, req);
             &fallback
@@ -3520,7 +3594,12 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
         }
     }
 
-    for (fi, field) in req.fields.iter().enumerate() {
+    for (fi, item) in draft.items.iter().enumerate() {
+        let field = &req.fields[item.field_idx];
+        let custom_label = item
+            .custom_idx
+            .and_then(|ci| req.fields[ci].title.as_deref())
+            .unwrap_or("Other");
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
@@ -3568,11 +3647,18 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
         }
 
         match (&field.kind, draft.values.get(fi)) {
-            (FieldKind::SingleSelect { options, .. }, Some(FieldDraft::Single(sel))) => {
+            (
+                FieldKind::SingleSelect { options, .. },
+                Some(FieldDraft::Single {
+                    selected,
+                    other_selected,
+                    other_text,
+                }),
+            ) => {
                 for (oi, opt) in options.iter().enumerate() {
                     let focused = active && oi == draft.option_idx;
                     let start = lines.len();
-                    let picked = *sel == Some(oi);
+                    let picked = !*other_selected && *selected == Some(oi);
                     let mark = if picked { "◉ " } else { "○ " };
                     let mark_style = if picked {
                         Style::new().fg(OK).add_modifier(Modifier::BOLD)
@@ -3598,8 +3684,48 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
                         focus_end = lines.len().saturating_sub(1);
                     }
                 }
+                if item.custom_idx.is_some() {
+                    let oi = options.len();
+                    let focused = active && oi == draft.option_idx;
+                    let start = lines.len();
+                    let picked = *other_selected;
+                    let mark = if picked { "◉ " } else { "○ " };
+                    let mark_style = if picked {
+                        Style::new().fg(OK).add_modifier(Modifier::BOLD)
+                    } else if focused {
+                        Style::new().fg(ACCENT)
+                    } else {
+                        DIM
+                    };
+                    let num = format!("{}. ", oi + 1);
+                    if let Some(cursor) = push_inline_other_option(
+                        &mut lines,
+                        &gutter,
+                        mark,
+                        mark_style,
+                        &num,
+                        custom_label,
+                        other_text,
+                        picked,
+                        focused,
+                        body_w,
+                    ) {
+                        text_cursor = Some(cursor);
+                    }
+                    if focused {
+                        focus_start = start;
+                        focus_end = lines.len().saturating_sub(1);
+                    }
+                }
             }
-            (FieldKind::MultiSelect { options, .. }, Some(FieldDraft::Multi(checks))) => {
+            (
+                FieldKind::MultiSelect { options, .. },
+                Some(FieldDraft::Multi {
+                    checks,
+                    other_checked,
+                    other_text,
+                }),
+            ) => {
                 for (oi, opt) in options.iter().enumerate() {
                     let focused = active && oi == draft.option_idx;
                     let start = lines.len();
@@ -3624,6 +3750,39 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
                         focused,
                         body_w,
                     );
+                    if focused {
+                        focus_start = start;
+                        focus_end = lines.len().saturating_sub(1);
+                    }
+                }
+                if item.custom_idx.is_some() {
+                    let oi = options.len();
+                    let focused = active && oi == draft.option_idx;
+                    let start = lines.len();
+                    let checked = *other_checked;
+                    let mark = if checked { "[x] " } else { "[ ] " };
+                    let mark_style = if checked {
+                        Style::new().fg(OK).add_modifier(Modifier::BOLD)
+                    } else if focused {
+                        Style::new().fg(ACCENT)
+                    } else {
+                        DIM
+                    };
+                    let num = format!("{}. ", oi + 1);
+                    if let Some(cursor) = push_inline_other_option(
+                        &mut lines,
+                        &gutter,
+                        mark,
+                        mark_style,
+                        &num,
+                        custom_label,
+                        other_text,
+                        checked,
+                        focused,
+                        body_w,
+                    ) {
+                        text_cursor = Some(cursor);
+                    }
                     if focused {
                         focus_start = start;
                         focus_end = lines.len().saturating_sub(1);
@@ -3718,13 +3877,28 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
         }
     }
 
-    let hint = hint_line(&[
-        ("↑/↓", "move"),
-        ("Space", "toggle"),
-        ("Tab", "field"),
-        ("Enter", "submit"),
-        ("Esc", "cancel"),
-    ]);
+    let hint = match (draft.focused_on_other(req), draft.items.len() > 1) {
+        (true, true) => hint_line(&[
+            ("↑/↓", "options"),
+            ("Tab", "field"),
+            ("Enter", "submit"),
+            ("Esc", "cancel"),
+        ]),
+        (true, false) => hint_line(&[("↑/↓", "options"), ("Enter", "submit"), ("Esc", "cancel")]),
+        (false, true) => hint_line(&[
+            ("↑/↓", "move"),
+            ("Space", "toggle"),
+            ("Tab", "field"),
+            ("Enter", "submit"),
+            ("Esc", "cancel"),
+        ]),
+        (false, false) => hint_line(&[
+            ("↑/↓", "move"),
+            ("Space", "toggle"),
+            ("Enter", "submit"),
+            ("Esc", "cancel"),
+        ]),
+    };
     let min_w = (hint.width() as u16 + 4).max(56).min(max_w);
     let mut content_w = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     if let Some((_, col)) = text_cursor {
@@ -4714,7 +4888,7 @@ mod tests {
         term.draw(|f| render(f, &app)).unwrap();
         assert!(dump(&term).contains("1 waiting"));
 
-        // Switch to session 1: question modal renders cleanly.
+        // Switch to session 1: question modal renders cleanly with inline Other option.
         app.selected = 1;
         app.sync_question_draft();
         term.draw(|f| render(f, &app)).unwrap();
@@ -4723,7 +4897,8 @@ mod tests {
         assert!(screen.contains("Which transport?"), "{screen}");
         assert!(screen.contains("1. ACP"), "{screen}");
         assert!(screen.contains("Standard stdio"), "{screen}");
-        assert!(screen.contains("Other"), "{screen}");
+        assert!(screen.contains("3. Other"), "{screen}");
+        assert!(!screen.contains("Tab field"), "{screen}");
     }
 
     #[test]
@@ -4913,6 +5088,18 @@ mod tests {
                         ),
                     },
                 },
+                QuestionField {
+                    key: "notes".into(),
+                    title: Some("Notes".into()),
+                    description: None,
+                    required: false,
+                    kind: FieldKind::Text {
+                        default: Some(
+                            "Standalone note field that also wraps onto multiple lines NOTE_END"
+                                .into(),
+                        ),
+                    },
+                },
             ],
         };
         app.handle_msg(Msg {
@@ -4920,7 +5107,7 @@ mod tests {
             body: UiMsg::Question(req),
         });
         app.sync_question_draft();
-        // Focus the last option in a short terminal: its wrapped tail must scroll into view.
+        // Focus the last preset option in a short terminal: its wrapped tail must scroll into view.
         if let Some(draft) = app.question_draft.as_mut() {
             draft.field_idx = 0;
             draft.option_idx = 2;
@@ -4930,7 +5117,21 @@ mod tests {
         let screen = dump(&short);
         assert!(screen.contains("BOTTOM_MARKER"), "{screen}");
 
-        // Focus the wrapped text field: tail and cursor stay visible inside the modal.
+        // Focus the inline Other option: wrapped custom text tail and cursor stay visible.
+        if let Some(draft) = app.question_draft.as_mut() {
+            draft.field_idx = 0;
+            draft.option_idx = 3;
+        }
+        app.cursor_pos.set(None);
+        short.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&short);
+        assert!(screen.contains("CURSOR_END"), "{screen}");
+        assert!(
+            app.cursor_pos.get().is_some(),
+            "expected inline Other text cursor"
+        );
+
+        // Focus the standalone wrapped text field: tail and cursor stay visible inside the modal.
         if let Some(draft) = app.question_draft.as_mut() {
             draft.field_idx = 1;
             draft.option_idx = 0;
@@ -4938,8 +5139,11 @@ mod tests {
         app.cursor_pos.set(None);
         short.draw(|f| render(f, &app)).unwrap();
         let screen = dump(&short);
-        assert!(screen.contains("CURSOR_END"), "{screen}");
-        assert!(app.cursor_pos.get().is_some(), "expected text cursor");
+        assert!(screen.contains("NOTE_END"), "{screen}");
+        assert!(
+            app.cursor_pos.get().is_some(),
+            "expected standalone text cursor"
+        );
     }
 
     #[test]
