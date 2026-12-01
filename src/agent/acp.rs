@@ -38,6 +38,12 @@ pub enum AcpError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptBlock {
     Text(String),
+    Image {
+        /// Base64-encoded image bytes.
+        data: String,
+        mime_type: String,
+        uri: Option<String>,
+    },
     ResourceLink {
         uri: String,
         name: String,
@@ -54,6 +60,21 @@ impl PromptBlock {
     fn to_json(&self) -> Value {
         match self {
             Self::Text(text) => json!({ "type": "text", "text": text }),
+            Self::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                let mut obj = json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": mime_type,
+                });
+                if let Some(u) = uri {
+                    obj["uri"] = json!(u);
+                }
+                obj
+            }
             Self::ResourceLink {
                 uri,
                 name,
@@ -832,6 +853,7 @@ pub struct AcpClient {
     commands: Vec<AvailableCommand>,
     usage: Option<UsageUpdate>,
     embedded_context: bool,
+    supports_image: bool,
     supports_steering: bool,
 }
 
@@ -873,6 +895,7 @@ impl AcpClient {
             commands: Vec::new(),
             usage: None,
             embedded_context: false,
+            supports_image: false,
             supports_steering: false,
         })
     }
@@ -1178,6 +1201,10 @@ impl AcpClient {
             .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.supports_image = result
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         self.supports_steering = result
             .pointer("/_meta/steering/supported")
             .and_then(Value::as_bool)
@@ -1193,6 +1220,11 @@ impl AcpClient {
     /// Whether the agent advertised `promptCapabilities.embeddedContext`.
     pub fn supports_embedded_context(&self) -> bool {
         self.embedded_context
+    }
+
+    /// Whether the agent advertised `promptCapabilities.image`.
+    pub fn supports_image(&self) -> bool {
+        self.supports_image
     }
 
     /// Whether the agent advertised `_meta.steering.supported` for mid-turn
@@ -3541,6 +3573,75 @@ for line in sys.stdin:
         assert_eq!(
             idle_ev,
             vec![Event::SteerPromptRequired("idle-steer".into())]
+        );
+    }
+
+    #[test]
+    fn prompt_blocks_reads_image_capability_and_sends_image_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":1,
+            "agentCapabilities":{"promptCapabilities":{"image":True}},
+            "agentInfo":{"name":"fake-vision"}
+        }}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"s1"}}), flush=True)
+    elif m == "session/prompt":
+        prompt = msg["params"]["prompt"]
+        summary = []
+        for b in prompt:
+            if b["type"] == "image":
+                summary.append(f"image:{b['mimeType']}:{b['data']}:{b.get('uri','')}")
+            else:
+                summary.append(f"{b['type']}:{b.get('text','')}")
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"|".join(summary)}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        client.initialize().unwrap();
+        assert!(client.supports_image());
+        assert!(!client.supports_embedded_context());
+        let sid = client.new_session(dir.path()).unwrap();
+        let blocks = vec![
+            PromptBlock::Text("look at [Image #1] [Image #2]".into()),
+            PromptBlock::Image {
+                data: "iVBORw==".into(),
+                mime_type: "image/png".into(),
+                uri: None,
+            },
+            PromptBlock::Image {
+                data: "/9j/".into(),
+                mime_type: "image/jpeg".into(),
+                uri: Some("file:///tmp/shot.jpg".into()),
+            },
+        ];
+        let mut out = String::new();
+        let stop = client
+            .prompt_blocks(
+                &sid,
+                &blocks,
+                |ev| {
+                    if let Event::AgentText(t) = ev {
+                        out.push_str(&t);
+                    }
+                },
+                |_| None,
+                |_| ElicitationResponse::Cancel,
+            )
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(
+            out,
+            "text:look at [Image #1] [Image #2]|image:image/png:iVBORw==:|image:image/jpeg:/9j/:file:///tmp/shot.jpg"
         );
     }
 }

@@ -15,6 +15,7 @@ use crate::agent::acp::{
     StopReason, TokenUsage, ToolContent, UsageUpdate,
 };
 use crate::agent::{install, AgentSpec};
+use crate::files::ImageAttachment;
 use crate::store::{self, Record};
 use crate::worktree::{Released, State as WorktreeState, Worktree};
 
@@ -247,11 +248,67 @@ pub struct ReadyInfo {
     pub steer: SteerHandle,
     pub supports_steering: bool,
     pub embedded_context: bool,
+    pub supports_image: bool,
     pub models: ModelState,
     pub effort: EffortState,
     pub modes: SessionModeState,
     pub commands: Vec<AvailableCommand>,
     pub usage: Option<UsageUpdate>,
+}
+
+/// A prompt plus any attached images, preserving `[Image #N]` placeholders so
+/// popping a queued prompt back into the editor restores its attachments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub images: Vec<(String, ImageAttachment)>,
+}
+
+impl QueuedPrompt {
+    pub fn text_only(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+
+    pub fn with_images(text: String, images: Vec<(String, ImageAttachment)>) -> Self {
+        Self { text, images }
+    }
+
+    pub fn attachments(&self) -> Vec<ImageAttachment> {
+        self.images.iter().map(|(_, img)| img.clone()).collect()
+    }
+}
+
+impl From<String> for QueuedPrompt {
+    fn from(text: String) -> Self {
+        Self::text_only(text)
+    }
+}
+
+impl From<&str> for QueuedPrompt {
+    fn from(text: &str) -> Self {
+        Self::text_only(text.to_string())
+    }
+}
+
+impl PartialEq<str> for QueuedPrompt {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other && self.images.is_empty()
+    }
+}
+
+impl PartialEq<&str> for QueuedPrompt {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other && self.images.is_empty()
+    }
+}
+
+impl PartialEq<String> for QueuedPrompt {
+    fn eq(&self, other: &String) -> bool {
+        self.text == *other && self.images.is_empty()
+    }
 }
 
 /// Result of submitting a prompt to a session (either normally or immediately).
@@ -297,7 +354,7 @@ pub struct Msg {
 }
 
 enum WorkerCmd {
-    Prompt(String),
+    Prompt(QueuedPrompt),
     SetModel(String),
     SetEffort(String),
     SetMode(String),
@@ -320,7 +377,7 @@ pub struct Session {
     pub pending_question: Option<ElicitationRequest>,
     /// FIFO queue of follow-up prompts waiting to run once the session is ready
     /// or the current turn finishes.
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<QueuedPrompt>,
     pub worktree: Option<Worktree>,
     /// Cached git dirty/ahead counts for `worktree`.
     pub worktree_state: Option<WorktreeState>,
@@ -346,6 +403,8 @@ pub struct Session {
     dir: PathBuf,
     /// Whether the agent advertised `promptCapabilities.embeddedContext`.
     embedded_context: bool,
+    /// Whether the agent advertised `promptCapabilities.image`.
+    supports_image: bool,
     /// Whether the agent advertised `_meta.steering.supported`.
     supports_steering: bool,
     /// Set when `send_now` cancelled an active turn so the front queued prompt
@@ -354,7 +413,10 @@ pub struct Session {
     /// Already-echoed steered prompts that received `promptRequired` or an RPC
     /// error and must be dispatched as a normal turn without duplicating
     /// `Entry::User`.
-    steer_fallback: VecDeque<String>,
+    steer_fallback: VecDeque<QueuedPrompt>,
+    /// Steered prompts currently in flight, retained so fallback preserves any
+    /// attached images.
+    pending_steers: VecDeque<QueuedPrompt>,
     cancel: Option<CancelHandle>,
     steer: Option<SteerHandle>,
     cmd_tx: Sender<WorkerCmd>,
@@ -442,9 +504,11 @@ impl Session {
             usage: SessionUsage::default(),
             dir,
             embedded_context: false,
+            supports_image: false,
             supports_steering: false,
             interrupt_for_next: false,
             steer_fallback: VecDeque::new(),
+            pending_steers: VecDeque::new(),
             cancel: None,
             steer: None,
             cmd_tx,
@@ -621,41 +685,65 @@ impl Session {
         self.supports_steering
     }
 
+    /// Whether the agent advertised `promptCapabilities.image`.
+    pub fn supports_image(&self) -> bool {
+        self.supports_image
+    }
+
+    #[cfg(test)]
+    pub fn set_supports_image(&mut self, supported: bool) {
+        self.supports_image = supported;
+    }
+
     /// Whether the session is currently cancelling a running turn in order to
     /// dispatch the front queued prompt immediately.
     pub fn is_interrupting(&self) -> bool {
         self.interrupt_for_next
     }
 
-    pub fn send_prompt(&mut self, text: String) {
+    pub fn send_prompt(&mut self, prompt: QueuedPrompt) {
         if !self.can_prompt() {
             return;
         }
-        self.send_prompt_inner(text, true);
+        self.send_prompt_inner(prompt, true);
     }
 
-    fn send_prompt_inner(&mut self, text: String, echo_user: bool) {
+    fn send_prompt_inner(&mut self, prompt: QueuedPrompt, echo_user: bool) {
         if echo_user {
-            self.entries.push(Entry::User(text.clone()));
+            self.entries.push(Entry::User(prompt.text.clone()));
+        }
+        if !self.supports_image {
+            let omitted = prompt
+                .images
+                .iter()
+                .filter(|(_, img)| img.uri.is_none())
+                .count();
+            if omitted > 0 {
+                let noun = if omitted == 1 { "image" } else { "images" };
+                self.entries.push(Entry::Notice(format!(
+                    "{} does not support image attachments; omitted {omitted} clipboard {noun}",
+                    self.spec.name
+                )));
+            }
         }
         self.status = Status::Running;
         self.attention = false;
         self.turn_started = Some(Instant::now());
         self.usage.begin_turn();
-        let _ = self.cmd_tx.send(WorkerCmd::Prompt(text));
+        let _ = self.cmd_tx.send(WorkerCmd::Prompt(prompt));
     }
 
     /// Submit a prompt normally: sends immediately when idle, otherwise appends
     /// to the session's FIFO queue (including while `Status::Starting`).
-    pub fn queue_prompt(&mut self, text: String) -> SubmitOutcome {
+    pub fn queue_prompt(&mut self, prompt: QueuedPrompt) -> SubmitOutcome {
         if self.status == Status::Failed {
             return SubmitOutcome::Rejected;
         }
         if self.can_prompt() {
-            self.send_prompt(text);
+            self.send_prompt(prompt);
             SubmitOutcome::Sent
         } else {
-            self.queue.push_back(text);
+            self.queue.push_back(prompt);
             SubmitOutcome::Queued
         }
     }
@@ -667,29 +755,44 @@ impl Session {
     /// - When running without steering: cancels the active turn and prepends
     ///   the prompt to the front of the queue so it dispatches on settlement.
     /// - When starting: prepends to the front of the queue so it runs on `Ready`.
-    pub fn send_now(&mut self, text: String) -> SubmitOutcome {
+    pub fn send_now(&mut self, prompt: QueuedPrompt) -> SubmitOutcome {
         if self.status == Status::Failed {
             return SubmitOutcome::Rejected;
         }
         if self.can_prompt() {
-            self.send_prompt(text);
+            self.send_prompt(prompt);
             return SubmitOutcome::Sent;
         }
         if self.status == Status::Starting {
-            self.queue.push_front(text);
+            self.queue.push_front(prompt);
             return SubmitOutcome::Queued;
         }
         if self.status == Status::Running && self.supports_steering {
             if let Some(steer) = &self.steer {
-                let blocks = crate::files::expand_mentions(&text, &self.dir, self.embedded_context);
-                if steer.steer(text.clone(), blocks).is_ok() {
-                    self.entries.push(Entry::User(text));
+                let attachments = prompt.attachments();
+                let (blocks, omitted) = crate::files::expand_prompt(
+                    &prompt.text,
+                    &attachments,
+                    &self.dir,
+                    self.embedded_context,
+                    self.supports_image,
+                );
+                if steer.steer(prompt.text.clone(), blocks).is_ok() {
+                    self.entries.push(Entry::User(prompt.text.clone()));
+                    if omitted > 0 {
+                        let noun = if omitted == 1 { "image" } else { "images" };
+                        self.entries.push(Entry::Notice(format!(
+                            "{} does not support image attachments; omitted {omitted} clipboard {noun}",
+                            self.spec.name
+                        )));
+                    }
+                    self.pending_steers.push_back(prompt);
                     self.attention = false;
                     return SubmitOutcome::Steered;
                 }
             }
         }
-        self.queue.push_front(text);
+        self.queue.push_front(prompt);
         self.interrupt_for_next = true;
         self.cancel_raw();
         SubmitOutcome::Interrupting
@@ -698,17 +801,17 @@ impl Session {
     /// Pop the front queued prompt and dispatch it immediately (sending if idle,
     /// or steering / interrupting if busy).
     pub fn send_next_queued(&mut self) -> SubmitOutcome {
-        let Some(text) = self.queue.pop_front() else {
+        let Some(prompt) = self.queue.pop_front() else {
             return SubmitOutcome::Rejected;
         };
         if self.queue.is_empty() {
             self.interrupt_for_next = false;
         }
-        self.send_now(text)
+        self.send_now(prompt)
     }
 
     /// Remove and return the most recently queued prompt (for editing).
-    pub fn pop_last_queued(&mut self) -> Option<String> {
+    pub fn pop_last_queued(&mut self) -> Option<QueuedPrompt> {
         let item = self.queue.pop_back();
         if self.queue.is_empty() {
             self.interrupt_for_next = false;
@@ -728,13 +831,22 @@ impl Session {
         if !auto_drain || !self.can_prompt() {
             return;
         }
-        if let Some(text) = self.steer_fallback.pop_front() {
-            self.send_prompt_inner(text, false);
+        if let Some(prompt) = self.steer_fallback.pop_front() {
+            self.send_prompt_inner(prompt, false);
             return;
         }
-        if let Some(text) = self.queue.pop_front() {
-            self.send_prompt_inner(text, true);
+        if let Some(prompt) = self.queue.pop_front() {
+            self.send_prompt_inner(prompt, true);
         }
+    }
+
+    fn take_pending_steer(&mut self, text: String) -> QueuedPrompt {
+        if let Some(pos) = self.pending_steers.iter().position(|p| p.text == text) {
+            if let Some(p) = self.pending_steers.remove(pos) {
+                return p;
+            }
+        }
+        QueuedPrompt::text_only(text)
     }
 
     /// Answer a pending permission request (`None` cancels the turn).
@@ -808,6 +920,7 @@ impl Session {
                 self.steer = Some(info.steer);
                 self.supports_steering = info.supports_steering;
                 self.embedded_context = info.embedded_context;
+                self.supports_image = info.supports_image;
                 self.status = Status::Idle;
                 self.models = info.models;
                 self.preferred_model = None;
@@ -841,6 +954,7 @@ impl Session {
             }
             UiMsg::TurnDone(stop) => {
                 let interrupting = std::mem::take(&mut self.interrupt_for_next);
+                self.pending_steers.clear();
                 self.status = Status::Idle;
                 self.turn_started = None;
                 self.pending = None;
@@ -857,6 +971,7 @@ impl Session {
                 self.status = Status::Failed;
                 self.interrupt_for_next = false;
                 self.steer_fallback.clear();
+                self.pending_steers.clear();
                 self.turn_started = None;
                 self.pending = None;
                 self.pending_question = None;
@@ -993,18 +1108,20 @@ impl Session {
                 self.usage.record_cache(ttl);
             }
             Event::SteerPromptRequired(text) => {
+                let prompt = self.take_pending_steer(text);
                 if self.can_prompt() {
-                    self.send_prompt_inner(text, false);
+                    self.send_prompt_inner(prompt, false);
                 } else {
-                    self.steer_fallback.push_back(text);
+                    self.steer_fallback.push_back(prompt);
                 }
             }
             Event::SteerFailed { text, .. } => {
                 self.supports_steering = false;
+                let prompt = self.take_pending_steer(text);
                 if self.can_prompt() {
-                    self.send_prompt_inner(text, false);
+                    self.send_prompt_inner(prompt, false);
                 } else {
-                    self.steer_fallback.push_back(text);
+                    self.steer_fallback.push_back(prompt);
                     self.interrupt_for_next = true;
                     self.cancel_raw();
                 }
@@ -1086,6 +1203,7 @@ fn worker(
             steer: client.steer_handle(&sid),
             supports_steering: client.supports_steering(),
             embedded_context: client.supports_embedded_context(),
+            supports_image: client.supports_image(),
             models: client.models().clone(),
             effort: client.effort().clone(),
             modes: client.modes().clone(),
@@ -1099,8 +1217,8 @@ fn worker(
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            let text = match cmd {
-                WorkerCmd::Prompt(text) => text,
+            let prompt = match cmd {
+                WorkerCmd::Prompt(prompt) => prompt,
                 WorkerCmd::SetModel(id) => {
                     let prev_cmds = client.commands().to_vec();
                     let prev_usage = client.usage().cloned();
@@ -1198,8 +1316,14 @@ fn worker(
                 }
                 WorkerCmd::Quit => break,
             };
-            let blocks =
-                crate::files::expand_mentions(&text, &cwd, client.supports_embedded_context());
+            let attachments = prompt.attachments();
+            let (blocks, _) = crate::files::expand_prompt(
+                &prompt.text,
+                &attachments,
+                &cwd,
+                client.supports_embedded_context(),
+                client.supports_image(),
+            );
             let stop = client
                 .prompt_blocks(
                     &sid,
@@ -1889,6 +2013,7 @@ mod tests {
             steer,
             supports_steering: false,
             embedded_context: false,
+            supports_image: false,
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
@@ -1898,7 +2023,7 @@ mod tests {
         drop(client);
         assert_eq!(s.status, Status::Running);
         assert_eq!(s.entries, vec![Entry::User("first".into())]);
-        assert_eq!(s.queue, VecDeque::from(vec!["second".to_string()]));
+        assert_eq!(s.queue, VecDeque::from(vec![QueuedPrompt::from("second")]));
         assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "first"));
 
         // First turn finishes -> automatically dispatches "second".
@@ -1939,7 +2064,10 @@ mod tests {
         assert!(s.is_interrupting());
         assert_eq!(
             s.queue,
-            VecDeque::from(vec!["urgent".to_string(), "later".to_string()])
+            VecDeque::from(vec![
+                QueuedPrompt::from("urgent"),
+                QueuedPrompt::from("later"),
+            ])
         );
 
         // Cancelled turn from interrupt-and-send suppresses `stopped: Cancelled` and runs "urgent".
@@ -1956,7 +2084,7 @@ mod tests {
         s.cancel();
         s.apply(UiMsg::TurnDone(StopReason::Cancelled));
         assert_eq!(s.status, Status::Idle);
-        assert_eq!(s.queue, VecDeque::from(vec!["later".to_string()]));
+        assert_eq!(s.queue, VecDeque::from(vec![QueuedPrompt::from("later")]));
         assert!(matches!(s.entries.last(), Some(Entry::Notice(n)) if n.contains("Cancelled")));
         assert!(cmd_rx.try_recv().is_err());
 
@@ -2015,5 +2143,61 @@ mod tests {
             ]
         );
         assert!(matches!(cmd_rx.try_recv(), Ok(WorkerCmd::Prompt(ref t)) if t == "retry"));
+    }
+
+    #[test]
+    fn queued_image_prompt_round_trips_and_notes_unsupported_clipboard_images() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Session::new(
+            0,
+            find("claude").unwrap(),
+            PathBuf::from("."),
+            cmd_tx,
+            perm_tx,
+            question_tx,
+        );
+        s.status = Status::Idle;
+        s.set_supports_image(true);
+
+        let img = crate::files::load_image_bytes(
+            b"\x89PNG\r\n\x1a\npayload",
+            None,
+            "clipboard".into(),
+            None,
+        )
+        .unwrap();
+        let prompt = QueuedPrompt::with_images(
+            "describe [Image #1]".into(),
+            vec![("[Image #1]".into(), img.clone())],
+        );
+
+        // Send when idle forwards attached image to worker.
+        assert_eq!(s.queue_prompt(prompt.clone()), SubmitOutcome::Sent);
+        assert_eq!(s.entries, vec![Entry::User("describe [Image #1]".into())]);
+        match cmd_rx.try_recv().unwrap() {
+            WorkerCmd::Prompt(sent) => {
+                assert_eq!(sent.text, "describe [Image #1]");
+                assert_eq!(sent.images.len(), 1);
+                assert_eq!(sent.images[0].1.mime_type, "image/png");
+            }
+            _ => panic!("expected WorkerCmd::Prompt"),
+        }
+
+        // Queue while running, pop back preserves the attachment.
+        assert_eq!(s.queue_prompt(prompt.clone()), SubmitOutcome::Queued);
+        let popped = s.pop_last_queued().unwrap();
+        assert_eq!(popped.text, "describe [Image #1]");
+        assert_eq!(popped.images.len(), 1);
+
+        // When supports_image is false, sending a clipboard-only image logs a clear notice.
+        s.apply(UiMsg::TurnDone(StopReason::EndTurn));
+        s.set_supports_image(false);
+        assert_eq!(s.queue_prompt(prompt), SubmitOutcome::Sent);
+        assert!(s
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n.contains("omitted 1 clipboard image"))));
     }
 }

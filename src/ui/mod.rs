@@ -1823,6 +1823,7 @@ fn render_queue(f: &mut Frame, app: &App, area: Rect) {
         };
         for (i, msg) in s.queue.iter().take(show).enumerate() {
             let preview: String = msg
+                .text
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
@@ -1888,6 +1889,18 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
         .padding(Padding::horizontal(1));
+    let image_count = app.active_image_count();
+    if image_count > 0 {
+        let label = if image_count == 1 {
+            " 1 image ".to_string()
+        } else {
+            format!(" {image_count} images ")
+        };
+        block = block.title_top(Line::styled(
+            label,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(s) = app.current() {
         let max_title_w = area.width.saturating_sub(4) as usize;
         if let Some(title) = prompt_usage_title(&s.usage, max_title_w) {
@@ -2157,6 +2170,7 @@ fn render_leader_popup(f: &mut Frame, app: &App, status: Rect) {
     let view_items: &[(&str, &str)] = &[
         ("/", "search"),
         ("g/G", "top / bottom"),
+        ("v", "paste image"),
         ("m", mouse_label),
         ("?", "help"),
         ("q", "quit"),
@@ -2759,6 +2773,7 @@ fn render_help(f: &mut Frame) {
         row("i / Enter", "insert mode, Esc for normal"),
         row("Enter / C-s", "send or queue / send now (also C-Enter)"),
         row("S-Enter / C-j", "insert newline (also Alt-Enter)"),
+        row("C-v / Alt-v", "paste clipboard image (or drop file path)"),
         row("↑/↓  C-x", "edit queued or history · clear queue"),
         row("/ @  d c y u", "slash, mentions, vim operators & undo"),
         Line::from(""),
@@ -2769,7 +2784,12 @@ fn render_help(f: &mut Frame) {
         pair("M", "model (/model)", "e", "effort (/effort)"),
         pair("o", "mode (/mode)", "u", "usage & context"),
         pair("t", "thoughts & tools", "x", "clear queue"),
-        pair("m / /", "mouse / search", "g/G ? q", "scroll / help / quit"),
+        pair(
+            "v / /",
+            "image / search",
+            "m g/G ? q",
+            "mouse / scroll / help / quit",
+        ),
         Line::from(""),
         heading("session & scroll"),
         row("S-Tab / C-o", "cycle session mode / toggle details"),
@@ -5940,5 +5960,56 @@ mod tests {
         app.mode = Mode::Insert;
         let mut tiny = Terminal::new(TestBackend::new(30, 10)).unwrap();
         tiny.draw(|f| render(f, &app)).unwrap();
+    }
+
+    #[test]
+    fn render_shows_attached_image_badge_and_help_and_leader_entries() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            PathBuf::from("/work"),
+            PathBuf::from("/wt"),
+            crate::store::Store::new(tempfile::tempdir().unwrap().keep()),
+            tx,
+        );
+        let (mut s, _) = Session::detached(0, find("claude").unwrap());
+        s.status = Status::Idle;
+        s.set_supports_image(true);
+        app.sessions.push(s);
+        app.mode = Mode::Insert;
+        let png = b"\x89PNG\r\n\x1a\n1234".to_vec();
+        app.handle_clipboard_image(Ok(Some(crate::clipboard::ClipboardImage::Bytes {
+            data: png.clone(),
+            mime_type: "image/png".into(),
+        })));
+
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&term);
+        assert!(screen.contains("1 image"), "{screen}");
+        assert!(screen.contains("[Image #1]"), "{screen}");
+
+        app.handle_clipboard_image(Ok(Some(crate::clipboard::ClipboardImage::Bytes {
+            data: png,
+            mime_type: "image/png".into(),
+        })));
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen2 = dump(&term);
+        assert!(screen2.contains("2 images"), "{screen2}");
+
+        // Leader popup lists `paste image`.
+        app.mode = Mode::Normal;
+        app.leader = true;
+        app.leader_hint = true;
+        term.draw(|f| render(f, &app)).unwrap();
+        let leader_screen = dump(&term);
+        assert!(leader_screen.contains("paste image"), "{leader_screen}");
+
+        // Help modal documents `C-v / Alt-v`.
+        app.leader = false;
+        app.leader_hint = false;
+        app.mode = Mode::Help;
+        term.draw(|f| render(f, &app)).unwrap();
+        let help_screen = dump(&term);
+        assert!(help_screen.contains("C-v / Alt-v"), "{help_screen}");
     }
 }

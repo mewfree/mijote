@@ -59,6 +59,9 @@ enum Command {
         /// ACP session mode (e.g. default, plan, acceptEdits, bypassPermissions)
         #[arg(short, long)]
         mode: Option<String>,
+        /// Attach one or more image files to the prompt
+        #[arg(short, long = "image")]
+        images: Vec<std::path::PathBuf>,
     },
 }
 
@@ -76,7 +79,8 @@ fn main() -> Result<()> {
             prompt,
             effort,
             mode,
-        } => ask(&agent, &prompt, effort.as_deref(), mode.as_deref()),
+            images,
+        } => ask(&agent, &prompt, effort.as_deref(), mode.as_deref(), &images),
     }
 }
 
@@ -115,7 +119,19 @@ fn install(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Result<()> {
+fn ask(
+    id: &str,
+    prompt: &str,
+    effort: Option<&str>,
+    mode: Option<&str>,
+    images: &[std::path::PathBuf],
+) -> Result<()> {
+    let mut loaded_images = Vec::with_capacity(images.len());
+    for path in images {
+        let img = files::load_image_file(path)
+            .map_err(|e| anyhow::anyhow!("--image {}: {e}", path.display()))?;
+        loaded_images.push(img);
+    }
     let (spec, program) = resolve(id)?;
     let cwd = std::env::current_dir()?;
     let mut client = AcpClient::spawn(&program.to_string_lossy(), spec.args, &cwd)
@@ -156,7 +172,19 @@ fn ask(id: &str, prompt: &str, effort: Option<&str>, mode: Option<&str>) -> Resu
         client.set_mode(&session, &chosen)?;
     }
 
-    let blocks = files::expand_mentions(prompt, &cwd, client.supports_embedded_context());
+    if !loaded_images.is_empty() && !client.supports_image() {
+        eprintln!(
+            "note: {} does not advertise image support; sending image file link(s)",
+            spec.name
+        );
+    }
+    let (blocks, _) = files::expand_prompt(
+        prompt,
+        &loaded_images,
+        &cwd,
+        client.supports_embedded_context(),
+        client.supports_image(),
+    );
     let mut usage = session::SessionUsage::default();
     if let Some(u) = client.usage().cloned() {
         usage.apply_update(u);
@@ -393,6 +421,11 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
                 app.handle_msg(msg);
             }
             app.tick();
+            if app.pending_image_paste {
+                app.pending_image_paste = false;
+                let result = clipboard::read_image();
+                app.handle_clipboard_image(result);
+            }
             if app.pending_bell {
                 app.pending_bell = false;
                 let mut out = std::io::stdout();
@@ -502,18 +535,25 @@ mod tests {
                 prompt,
                 effort: Some(e),
                 mode: None,
-            }) if agent == "claude" && prompt == "hi" && e == "high"
+                images,
+            }) if agent == "claude" && prompt == "hi" && e == "high" && images.is_empty()
         ));
 
-        let cli = Cli::try_parse_from(["mijote", "ask", "-e", "low", "-m", "plan", "claude", "hi"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "mijote", "ask", "-e", "low", "-m", "plan", "-i", "a.png", "--image", "b.jpg",
+            "claude", "hi",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Ask {
                 effort: Some(e),
                 mode: Some(m),
+                images,
                 ..
-            }) if e == "low" && m == "plan"
+            }) if e == "low"
+                && m == "plan"
+                && images == vec![std::path::PathBuf::from("a.png"), std::path::PathBuf::from("b.jpg")]
         ));
     }
 }

@@ -12,10 +12,11 @@ use ratatui::layout::Rect;
 use crate::agent::acp::{ElicitationRequest, ElicitationResponse, Event, FieldKind, QuestionField};
 use crate::agent::install::AgentStatus;
 use crate::agent::{self, AgentSpec};
+use crate::clipboard::ClipboardImage;
 use crate::editor::Editor;
-use crate::files::{self, FileMatch};
+use crate::files::{self, FileMatch, ImageAttachment};
 use crate::selection::Selection;
-use crate::session::{Entry, Msg, Session, Status, SubmitOutcome, UiMsg};
+use crate::session::{Entry, Msg, QueuedPrompt, Session, Status, SubmitOutcome, UiMsg};
 use crate::store::Store;
 use crate::ui::{self, Region};
 use crate::worktree::Worktree;
@@ -462,6 +463,7 @@ struct HistoryDraft {
     text: String,
     cursor: usize,
     pastes: Vec<(String, String)>,
+    images: Vec<(String, ImageAttachment)>,
 }
 
 struct HistoryNav {
@@ -489,6 +491,9 @@ pub struct App {
     /// Large pastes shown in `input` as a placeholder: (placeholder, text).
     /// Expanded on submit.
     pastes: Vec<(String, String)>,
+    /// Pasted/dropped images shown in `input` as `[Image #N]` placeholders.
+    /// Sent as ACP `image` blocks on submit while their placeholder remains.
+    images: Vec<(String, ImageAttachment)>,
     /// The leader key was pressed; the next key is an app-level command.
     pub leader: bool,
     /// Whether the delayed floating which-key popup is currently visible.
@@ -543,6 +548,9 @@ pub struct App {
     pub cursor_pos: Cell<Option<(u16, u16)>>,
     /// Text to put on the clipboard; the event loop owns the terminal I/O.
     pub pending_copy: Option<String>,
+    /// Set when the user requests pasting an image from the system clipboard;
+    /// the event loop reads the clipboard and passes it to `handle_clipboard_image`.
+    pub pending_image_paste: bool,
     /// Set when a background session needs attention; the event loop rings BEL.
     pub pending_bell: bool,
     pub should_quit: bool,
@@ -586,6 +594,7 @@ impl App {
             mention_files: None,
             slash: None,
             pastes: Vec::new(),
+            images: Vec::new(),
             leader: false,
             leader_hint: false,
             leader_due: None,
@@ -613,6 +622,7 @@ impl App {
             trace_toggles: RefCell::new(Vec::new()),
             cursor_pos: Cell::new(None),
             pending_copy: None,
+            pending_image_paste: false,
             pending_bell: false,
             should_quit: false,
             mouse: true,
@@ -1034,6 +1044,12 @@ impl App {
             return;
         }
         self.selection = None;
+        if text.is_empty() {
+            // Some terminals emit an empty bracketed paste when Cmd-v is pressed
+            // while the system clipboard holds an image instead of text.
+            self.pending_image_paste = true;
+            return;
+        }
         // Terminals send \r or \r\n for line breaks; tabs would break the
         // cursor column maths, and other control chars can corrupt the screen.
         let text: String = text
@@ -1043,6 +1059,28 @@ impl App {
             .chars()
             .filter(|&c| c == '\n' || !c.is_control())
             .collect();
+        let dir = self
+            .current()
+            .map(|s| s.dir(&self.cwd).to_path_buf())
+            .unwrap_or_else(|| self.cwd.clone());
+        if let Some(paths) = files::parse_pasted_image_paths(&text, &dir) {
+            let mut loaded = Vec::new();
+            let mut last_err = None;
+            for path in paths {
+                match files::load_image_file(&path) {
+                    Ok(att) => loaded.push(att),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if loaded.is_empty() {
+                if let Some(err) = last_err {
+                    self.set_message(err);
+                }
+            } else {
+                self.attach_images(loaded);
+            }
+            return;
+        }
         let lines = text.matches('\n').count() + 1;
         if lines <= PASTE_COLLAPSE_LINES && text.chars().count() <= PASTE_COLLAPSE_CHARS {
             self.input.insert_str(&text);
@@ -1054,6 +1092,147 @@ impl App {
         self.input.insert_str(&placeholder);
         self.pastes.push((placeholder, text));
         self.update_completions();
+    }
+
+    /// Ask the event loop to read an image from the system clipboard and insert
+    /// it into the prompt box.
+    pub fn request_clipboard_image(&mut self) {
+        if self.sessions.is_empty()
+            || self.confirm.is_some()
+            || self
+                .current()
+                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+        {
+            return;
+        }
+        if self.mode == Mode::Normal {
+            self.input.checkpoint();
+            self.mode = Mode::Insert;
+        }
+        if self.mode != Mode::Insert {
+            return;
+        }
+        self.selection = None;
+        self.pending_image_paste = true;
+    }
+
+    /// Handle the result of reading an image from the system clipboard.
+    pub fn handle_clipboard_image(&mut self, result: Result<Option<ClipboardImage>, String>) {
+        if self.mode != Mode::Insert
+            || self.sessions.is_empty()
+            || self.confirm.is_some()
+            || self
+                .current()
+                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+        {
+            return;
+        }
+        let item = match result {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.set_message("no image on clipboard");
+                return;
+            }
+            Err(e) => {
+                self.set_message(format!("clipboard image error: {e}"));
+                return;
+            }
+        };
+        let loaded = match item {
+            ClipboardImage::Bytes { data, mime_type } => {
+                files::load_image_bytes(&data, Some(&mime_type), "clipboard".to_string(), None)
+            }
+            ClipboardImage::File(path) => files::load_image_file(&path),
+        };
+        match loaded {
+            Ok(att) => self.attach_images(vec![att]),
+            Err(e) => self.set_message(e),
+        }
+    }
+
+    /// Insert `[Image #N]` placeholder(s) into the prompt and retain their
+    /// encoded payloads until submitted.
+    fn attach_images(&mut self, attachments: Vec<ImageAttachment>) {
+        if attachments.is_empty() {
+            return;
+        }
+        let ready_no_image = self
+            .current()
+            .is_some_and(|s| s.status != Status::Starting && !s.supports_image());
+        let agent_name = self.current().map_or("agent", |s| s.spec.name);
+        let kept: Vec<ImageAttachment> = if ready_no_image {
+            attachments
+                .into_iter()
+                .filter(|att| att.uri.is_some())
+                .collect()
+        } else {
+            attachments
+        };
+        if kept.is_empty() {
+            self.set_message(format!("{agent_name} does not support image attachments"));
+            return;
+        }
+
+        let start_id = self.images.len() + 1;
+        let count = kept.len();
+        let total_bytes: usize = kept.iter().map(|a| a.byte_len).sum();
+        let first_desc = kept.first().map(|a| {
+            if a.label == "clipboard" {
+                format!(
+                    "{}, {}",
+                    a.format_label(),
+                    files::format_byte_size(a.byte_len)
+                )
+            } else {
+                format!("{}, {}", a.label, files::format_byte_size(a.byte_len))
+            }
+        });
+
+        let mut placeholders = Vec::with_capacity(count);
+        for att in kept {
+            let n = self.images.len() + 1;
+            let placeholder = format!("[Image #{n}]");
+            placeholders.push(placeholder.clone());
+            self.images.push((placeholder, att));
+        }
+        self.input.insert_str(&placeholders.join(" "));
+        self.update_completions();
+
+        let suffix = if ready_no_image { " as file link" } else { "" };
+        if count == 1 {
+            let desc = first_desc.unwrap_or_default();
+            self.set_message(format!("attached Image #{start_id} ({desc}){suffix}"));
+        } else {
+            self.set_message(format!(
+                "attached {count} images ({}){suffix}",
+                files::format_byte_size(total_bytes)
+            ));
+        }
+    }
+
+    /// Number of attached images whose `[Image #N]` placeholder is still in the
+    /// prompt editor.
+    pub fn active_image_count(&self) -> usize {
+        if self.images.is_empty() {
+            return 0;
+        }
+        let text = self.input.text();
+        self.images
+            .iter()
+            .filter(|(ph, _)| text.contains(ph.as_str()))
+            .count()
+    }
+
+    /// Return attached images whose placeholder still appears in `text`,
+    /// ordered by their first appearance in `text`.
+    fn active_images_for(&self, text: &str) -> Vec<(String, ImageAttachment)> {
+        let mut found: Vec<(usize, &(String, ImageAttachment))> = self
+            .images
+            .iter()
+            .filter_map(|entry| text.find(entry.0.as_str()).map(|pos| (pos, entry)))
+            .collect();
+        found.sort_by_key(|(pos, _)| *pos);
+        found.into_iter().map(|(_, entry)| entry.clone()).collect()
     }
 
     /// `text` with paste placeholders replaced by what was pasted. A
@@ -1891,6 +2070,7 @@ impl App {
             KeyCode::Char('e') => self.open_effort(),
             KeyCode::Char('o') => self.open_session_mode(),
             KeyCode::Char('u') => self.open_usage(),
+            KeyCode::Char('v') if !self.sessions.is_empty() => self.request_clipboard_image(),
             KeyCode::Char('x') => self.clear_queue(),
             KeyCode::Char('s') | KeyCode::Tab => self.open_switcher(),
             KeyCode::Char('?') => self.mode = Mode::Help,
@@ -2348,6 +2528,9 @@ impl App {
                 self.input.kill_line_back();
                 self.update_completions();
             }
+            KeyCode::Char('v') if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+                self.request_clipboard_image();
+            }
             KeyCode::Char('s') if ctrl => {
                 self.submit_input(true);
             }
@@ -2444,19 +2627,22 @@ impl App {
             self.history_nav = None;
             self.input.clear();
             self.pastes.clear();
+            self.images.clear();
             self.clear_completions();
             return;
         }
         let text = self.expand_pastes(&text);
+        let images = self.active_images_for(&text);
+        let prompt = QueuedPrompt::with_images(text.clone(), images);
         let Some(s) = self.current_mut() else {
             return;
         };
         let id = s.id;
         let agent = s.spec.id;
         let outcome = if immediate {
-            s.send_now(text.clone())
+            s.send_now(prompt)
         } else {
-            s.queue_prompt(text.clone())
+            s.queue_prompt(prompt)
         };
         self.finish_submit(outcome, id, agent, Some(text));
     }
@@ -2505,19 +2691,21 @@ impl App {
             self.history_nav = None;
             self.input.clear();
             self.pastes.clear();
+            self.images.clear();
             self.clear_completions();
         }
     }
 
     fn pop_queued_to_input(&mut self) -> bool {
         let popped = self.current_mut().and_then(Session::pop_last_queued);
-        let Some(text) = popped else {
+        let Some(prompt) = popped else {
             return false;
         };
         let normal = self.mode == Mode::Normal;
         self.pastes.clear();
+        self.images = prompt.images;
         self.clear_completions();
-        self.input.set_text_at(&text, usize::MAX, normal);
+        self.input.set_text_at(&prompt.text, usize::MAX, normal);
         if !normal {
             self.input.checkpoint();
         }
@@ -2578,6 +2766,7 @@ impl App {
                     text: self.input.text(),
                     cursor: self.input.cursor_index(),
                     pastes: std::mem::take(&mut self.pastes),
+                    images: std::mem::take(&mut self.images),
                 };
                 let last = self.history.len() - 1;
                 self.history_nav = Some(HistoryNav { index: last, draft });
@@ -2589,6 +2778,7 @@ impl App {
         }
         let entry = self.history[target].clone();
         self.pastes.clear();
+        self.images.clear();
         self.clear_completions();
         self.input.set_text_first_line_end(&entry, normal);
         if !normal {
@@ -2608,10 +2798,12 @@ impl App {
             }
             let entry = self.history[target].clone();
             self.pastes.clear();
+            self.images.clear();
             self.clear_completions();
             self.input.set_text_at(&entry, usize::MAX, normal);
         } else if let Some(nav) = self.history_nav.take() {
             self.pastes = nav.draft.pastes;
+            self.images = nav.draft.images;
             self.clear_completions();
             self.input
                 .set_text_at(&nav.draft.text, nav.draft.cursor, normal);
@@ -5458,5 +5650,111 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.sessions[0].queue.is_empty());
         assert_eq!(app.message(), Some("change the model between turns"));
+    }
+
+    #[test]
+    fn image_paste_shortcuts_and_empty_bracketed_paste_request_clipboard_image() {
+        let (mut app, _) = app_with_session();
+        app.sessions[0].set_supports_image(true);
+
+        // Normal-mode empty paste is ignored; Insert-mode empty paste triggers clipboard read.
+        app.handle_paste("");
+        assert!(!app.pending_image_paste);
+        app.mode = Mode::Insert;
+        app.handle_paste("");
+        assert!(app.pending_image_paste);
+        app.pending_image_paste = false;
+
+        // Ctrl-v and Alt-v in Insert mode trigger clipboard read.
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert!(app.pending_image_paste);
+        app.pending_image_paste = false;
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert!(app.pending_image_paste);
+        app.pending_image_paste = false;
+
+        // Leader + v from Normal mode switches to Insert mode and triggers clipboard read.
+        app.mode = Mode::Normal;
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Insert);
+        assert!(app.pending_image_paste);
+    }
+
+    #[test]
+    fn clipboard_and_pasted_file_images_attach_filter_queue_and_preserve_draft() {
+        let (mut app, _) = app_with_session();
+        app.sessions[0].set_supports_image(true);
+        app.mode = Mode::Insert;
+
+        // Empty clipboard and errors show notices cleanly.
+        app.handle_clipboard_image(Ok(None));
+        assert_eq!(app.message(), Some("no image on clipboard"));
+        app.handle_clipboard_image(Err("boom".into()));
+        assert!(app.message().is_some_and(|m| m.contains("boom")));
+
+        // Valid PNG clipboard bytes insert `[Image #1]` and count as active.
+        let png = b"\x89PNG\r\n\x1a\n123456".to_vec();
+        app.handle_clipboard_image(Ok(Some(ClipboardImage::Bytes {
+            data: png.clone(),
+            mime_type: "image/png".into(),
+        })));
+        assert_eq!(app.input.text(), "[Image #1]");
+        assert_eq!(app.active_image_count(), 1);
+        assert!(app
+            .message()
+            .is_some_and(|m| m.contains("attached Image #1 (PNG")));
+
+        // Pasting an image file path from disk attaches `[Image #2]`.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("screen shot.png");
+        std::fs::write(&file, &png).unwrap();
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_paste(&format!("'{}'", file.display()));
+        assert_eq!(app.input.text(), "[Image #1] [Image #2]");
+        assert_eq!(app.active_image_count(), 2);
+
+        // Deleting `[Image #1]` drops it from active_image_count.
+        app.input.set_text_at("only [Image #2]", usize::MAX, false);
+        assert_eq!(app.active_image_count(), 1);
+
+        // History navigation preserves unsent draft with its image attachment.
+        app.history.push("older prompt".into());
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input.text(), "older prompt");
+        assert_eq!(app.active_image_count(), 0);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.input.text(), "only [Image #2]");
+        assert_eq!(app.active_image_count(), 1);
+
+        // Queue while running, pop back with Up restores the image attachment.
+        app.sessions[0].send_prompt("busy".into());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input.is_empty());
+        assert_eq!(app.active_image_count(), 0);
+        assert_eq!(app.sessions[0].queue.len(), 1);
+        assert_eq!(app.sessions[0].queue[0].images.len(), 1);
+        assert_eq!(app.sessions[0].queue[0].images[0].0, "[Image #2]");
+
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input.text(), "only [Image #2]");
+        assert_eq!(app.active_image_count(), 1);
+
+        // Ready session without image capability rejects clipboard-only images but accepts file links.
+        app.input.clear();
+        app.images.clear();
+        app.sessions[0].set_supports_image(false);
+        app.handle_clipboard_image(Ok(Some(ClipboardImage::Bytes {
+            data: png,
+            mime_type: "image/png".into(),
+        })));
+        assert!(app.input.is_empty());
+        assert!(app
+            .message()
+            .is_some_and(|m| m.contains("does not support image attachments")));
+
+        app.handle_clipboard_image(Ok(Some(ClipboardImage::File(file))));
+        assert_eq!(app.input.text(), "[Image #1]");
+        assert!(app.message().is_some_and(|m| m.contains("as file link")));
     }
 }
