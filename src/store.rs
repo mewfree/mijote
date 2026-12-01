@@ -163,6 +163,21 @@ impl Store {
         let _ = std::fs::remove_file(self.path(key));
     }
 
+    /// Clear the saved worktree metadata on an existing record (e.g. after the
+    /// user deletes the worktree on exit) while keeping the transcript.
+    pub fn clear_worktree(&self, key: &str) {
+        let path = self.path(key);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut rec) = serde_json::from_slice::<Record>(&bytes) else {
+            return;
+        };
+        if rec.worktree.take().is_some() {
+            let _ = self.save(key, &rec);
+        }
+    }
+
     /// Record the agent id used in the most recent conversation.
     pub fn save_last_agent(&self, agent: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
@@ -438,5 +453,52 @@ mod tests {
         assert_eq!(root_from_wt, root_from_repo);
         assert_ne!(root_from_other, root_from_repo);
         assert_eq!(root_from_other, std::fs::canonicalize(&other).unwrap());
+    }
+
+    #[test]
+    fn clear_worktree_drops_worktree_while_preserving_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let wt = Worktree::create(&repo, &dir.path().join("wts"), "claude").unwrap();
+        let rec = Record {
+            agent: "claude".into(),
+            cwd: repo.clone(),
+            worktree: Some(wt),
+            entries: vec![Entry::User("hi".into())],
+            model: None,
+            effort: None,
+            mode: None,
+            label: Some("feat".into()),
+        };
+        store.save("100-claude", &rec).unwrap();
+        store.clear_worktree("100-claude");
+        // Missing key is a no-op.
+        store.clear_worktree("does-not-exist");
+
+        let loaded = store.load(&repo);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].1.worktree.is_none());
+        assert_eq!(loaded[0].1.label.as_deref(), Some("feat"));
+        assert_eq!(loaded[0].1.entries.len(), 1);
     }
 }

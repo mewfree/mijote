@@ -382,10 +382,11 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
     use crossterm::execute;
 
     let (tx, rx) = mpsc::channel();
+    let store = store::Store::new(agent::install::data_dir().join("sessions"));
     let mut app = app::App::new(
         std::env::current_dir()?,
         agent::install::data_dir().join("worktrees"),
-        store::Store::new(agent::install::data_dir().join("sessions")),
+        store.clone(),
         tx,
     );
     app.default_mode = default_mode;
@@ -471,22 +472,114 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
     }
     ratatui::restore();
 
-    // Stop agents and release untouched worktrees; report what was kept.
+    // Stop agents and release untouched worktrees; prompt for any that have changes.
     let mut pending = app.close_all();
+    let mut kept = Vec::new();
     while pending > 0 {
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(session::Msg {
-                body: session::UiMsg::Closed(text),
+                body: session::UiMsg::Closed(closed),
                 ..
             }) => {
-                println!("{text}");
+                if closed.kept_worktree.is_some() {
+                    kept.push(closed);
+                } else {
+                    println!("{}", closed.message);
+                }
                 pending -= 1;
             }
             Ok(_) => {}
             Err(_) => break,
         }
     }
+    if !kept.is_empty() {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let stdout = std::io::stdout();
+            let mut writer = stdout.lock();
+            for closed in kept {
+                if let Some(kept_wt) = &closed.kept_worktree {
+                    prompt_kept_worktree(
+                        &closed.name,
+                        &closed.key,
+                        kept_wt,
+                        &store,
+                        &mut reader,
+                        &mut writer,
+                    );
+                }
+            }
+        } else {
+            for closed in kept {
+                println!("{}", closed.message);
+            }
+        }
+    }
     result
+}
+
+fn format_worktree_changes(state: worktree::State) -> String {
+    let commits = match state.commits {
+        0 => None,
+        1 => Some("1 commit".to_string()),
+        n => Some(format!("{n} commits")),
+    };
+    match (state.dirty, commits) {
+        (true, Some(c)) => format!("uncommitted changes, {c}"),
+        (true, None) => "uncommitted changes".to_string(),
+        (false, Some(c)) => c,
+        (false, None) => "changes".to_string(),
+    }
+}
+
+fn prompt_kept_worktree<R: std::io::BufRead, W: Write>(
+    name: &str,
+    key: &str,
+    kept: &session::KeptWorktree,
+    store: &store::Store,
+    reader: &mut R,
+    writer: &mut W,
+) {
+    let wt = &kept.worktree;
+    let changes = format_worktree_changes(kept.state);
+    let _ = writeln!(
+        writer,
+        "{name} session closed; worktree {} ({changes}) at {}",
+        wt.branch,
+        wt.path.display()
+    );
+    let _ = write!(writer, "Delete worktree and branch {}? [y/N] ", wt.branch);
+    let _ = writer.flush();
+
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => {
+            let _ = writeln!(writer);
+            let _ = writeln!(writer, "kept {} at {}", wt.branch, wt.path.display());
+        }
+        Ok(_) => {
+            let answer = line.trim();
+            if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+                match wt.remove() {
+                    Ok(()) => {
+                        store.clear_worktree(key);
+                        let _ = writeln!(writer, "deleted {}", wt.branch);
+                    }
+                    Err(e) => {
+                        let _ = writeln!(writer, "worktree cleanup failed: {e}");
+                    }
+                }
+            } else {
+                let _ = writeln!(writer, "kept {} at {}", wt.branch, wt.path.display());
+            }
+        }
+        Err(_) => {
+            let _ = writeln!(writer);
+            let _ = writeln!(writer, "kept {} at {}", wt.branch, wt.path.display());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -555,5 +648,148 @@ mod tests {
                 && m == "plan"
                 && images == vec![std::path::PathBuf::from("a.png"), std::path::PathBuf::from("b.jpg")]
         ));
+    }
+
+    fn init_git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn format_worktree_changes_describes_dirty_and_commits() {
+        assert_eq!(
+            format_worktree_changes(worktree::State {
+                dirty: true,
+                commits: 0
+            }),
+            "uncommitted changes"
+        );
+        assert_eq!(
+            format_worktree_changes(worktree::State {
+                dirty: false,
+                commits: 1
+            }),
+            "1 commit"
+        );
+        assert_eq!(
+            format_worktree_changes(worktree::State {
+                dirty: false,
+                commits: 3
+            }),
+            "3 commits"
+        );
+        assert_eq!(
+            format_worktree_changes(worktree::State {
+                dirty: true,
+                commits: 2
+            }),
+            "uncommitted changes, 2 commits"
+        );
+    }
+
+    #[test]
+    fn prompt_kept_worktree_deletes_on_yes_and_clears_record() {
+        let repo = init_git_repo();
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store::Store::new(store_dir.path().to_path_buf());
+
+        let wt = worktree::Worktree::create(repo.path(), root.path(), "claude").unwrap();
+        std::fs::write(wt.path.join("dirty.txt"), "x").unwrap();
+        let state = wt.state().unwrap();
+        let rec = store::Record {
+            agent: "claude".into(),
+            cwd: repo.path().to_path_buf(),
+            worktree: Some(wt.clone()),
+            entries: vec![],
+            model: None,
+            effort: None,
+            mode: None,
+            label: None,
+        };
+        store.save("1-claude", &rec).unwrap();
+
+        let kept = session::KeptWorktree {
+            worktree: wt.clone(),
+            state,
+        };
+        let mut reader = std::io::Cursor::new("y\n");
+        let mut out = Vec::new();
+        prompt_kept_worktree(
+            "Claude Code",
+            "1-claude",
+            &kept,
+            &store,
+            &mut reader,
+            &mut out,
+        );
+
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Delete worktree and branch"));
+        assert!(text.contains(&format!("deleted {}", wt.branch)));
+        assert!(!wt.path.exists());
+        let loaded = store.load(repo.path());
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].1.worktree.is_none());
+    }
+
+    #[test]
+    fn prompt_kept_worktree_keeps_on_default_or_eof() {
+        let repo = init_git_repo();
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store::Store::new(store_dir.path().to_path_buf());
+
+        let wt = worktree::Worktree::create(repo.path(), root.path(), "claude").unwrap();
+        std::fs::write(wt.path.join("dirty.txt"), "x").unwrap();
+        let state = wt.state().unwrap();
+        let kept = session::KeptWorktree {
+            worktree: wt.clone(),
+            state,
+        };
+
+        // Empty Enter defaults to keep.
+        let mut reader = std::io::Cursor::new("\n");
+        let mut out = Vec::new();
+        prompt_kept_worktree(
+            "Claude Code",
+            "1-claude",
+            &kept,
+            &store,
+            &mut reader,
+            &mut out,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("kept {}", wt.branch)));
+        assert!(wt.path.exists());
+
+        // EOF (Ctrl-D) also keeps and prints a newline first.
+        let mut eof = std::io::Cursor::new("");
+        let mut out = Vec::new();
+        prompt_kept_worktree("Claude Code", "1-claude", &kept, &store, &mut eof, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("\nkept {}", wt.branch)));
+        assert!(wt.path.exists());
     }
 }

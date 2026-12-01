@@ -51,6 +51,8 @@ Task -> session(s) grouping, and a way to list and reopen records saved from oth
 =src/worktree.rs=: each session gets branch =mijote/<agent>-<n>= in a worktree under =$MIJOTE_HOME/worktrees/<repo>/=, based on the repo's =HEAD=. Outside a git repo (or with no commits) the session falls back to the current directory with a notice. On =d= close or quit, an untouched worktree and branch are deleted; one with changes or commits is kept and reported. Shells out to =git=. Verified in a pty against a real repo.
 ** DONE Worktrees: optional
 =n= opens the picker for an isolated session (worktree, as before); =N= opens it for a session that runs directly in the current directory and branch (no worktree, nothing to clean up). Picker title says which. Still TODO: a config default once =src/config.rs= exists.
+** DONE Worktrees: prompt to delete kept worktrees on exit
+=Worktree::remove= in =src/worktree.rs= force-removes a worktree and deletes its branch even when dirty or ahead, and =Released::Kept= now carries =State=. =UiMsg::Closed= in =src/session.rs= carries =ClosedSession= (with optional =KeptWorktree=), =Store::clear_worktree= in =src/store.rs= drops stale worktree metadata on saved records when deleted, and =tui= / =prompt_kept_worktree= in =src/main.rs= keep auto-deleting clean/untouched worktrees while prompting =[y/N]= on interactive exit for any worktree with uncommitted changes or commits (defaulting to keep on Enter, EOF, or non-TTY stdin).
 ** TODO Worktrees: review and merge flow
 Show the session branch's diff/commits in the TUI; actions to merge, cherry-pick, open a PR, or discard. Today kept branches are only reported on close.
 ** TODO Worktrees: start from the dirty tree (optional)

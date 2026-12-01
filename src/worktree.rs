@@ -42,7 +42,11 @@ pub enum Released {
     /// Untouched, so worktree and branch were deleted.
     Removed,
     /// Had changes or commits; left on disk for the user.
-    Kept { path: PathBuf, branch: String },
+    Kept {
+        path: PathBuf,
+        branch: String,
+        state: State,
+    },
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
@@ -129,13 +133,21 @@ impl Worktree {
     /// Delete the worktree and branch if the session changed nothing;
     /// otherwise leave both in place and say where they are.
     pub fn release(&self) -> Result<Released, WorktreeError> {
-        let st = self.state()?;
-        if st.dirty || st.commits > 0 {
+        let state = self.state()?;
+        if state.dirty || state.commits > 0 {
             return Ok(Released::Kept {
                 path: self.path.clone(),
                 branch: self.branch.clone(),
+                state,
             });
         }
+        self.remove()?;
+        Ok(Released::Removed)
+    }
+
+    /// Force-delete the worktree and its branch, even if it has uncommitted
+    /// changes or commits.
+    pub fn remove(&self) -> Result<(), WorktreeError> {
         git(
             &self.repo,
             &[
@@ -146,7 +158,7 @@ impl Worktree {
             ],
         )?;
         git(&self.repo, &["branch", "-D", &self.branch])?;
-        Ok(Released::Removed)
+        Ok(())
     }
 }
 
@@ -237,8 +249,39 @@ mod tests {
         );
         assert!(matches!(
             committed.release().unwrap(),
-            Released::Kept { .. }
+            Released::Kept {
+                state: State {
+                    dirty: false,
+                    commits: 1
+                },
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn remove_deletes_dirty_and_committed_worktrees_and_branches() {
+        let r = repo();
+        let root = tempfile::tempdir().unwrap();
+
+        let dirty = Worktree::create(r.path(), root.path(), "dirty").unwrap();
+        std::fs::write(dirty.path.join("a.txt"), "modified").unwrap();
+        std::fs::write(dirty.path.join("untracked.txt"), "u").unwrap();
+        dirty.remove().unwrap();
+        assert!(!dirty.path.exists());
+        assert!(git(r.path(), &["branch", "--list", &dirty.branch])
+            .unwrap()
+            .is_empty());
+
+        let committed = Worktree::create(r.path(), root.path(), "committed").unwrap();
+        std::fs::write(committed.path.join("c.txt"), "c").unwrap();
+        run(&committed.path, &["add", "."]);
+        run(&committed.path, &["commit", "-q", "-m", "work"]);
+        committed.remove().unwrap();
+        assert!(!committed.path.exists());
+        assert!(git(r.path(), &["branch", "--list", &committed.branch])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

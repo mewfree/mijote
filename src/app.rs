@@ -723,8 +723,8 @@ impl App {
     }
 
     pub fn handle_msg(&mut self, msg: Msg) {
-        if let UiMsg::Closed(text) = msg.body {
-            self.set_message(text);
+        if let UiMsg::Closed(closed) = msg.body {
+            self.set_message(closed.message);
             return;
         }
         let is_ready = matches!(msg.body, UiMsg::Ready(..));
@@ -3552,7 +3552,12 @@ mod tests {
         let (mut app, _) = app_with_session();
         app.handle_msg(Msg {
             session: 7,
-            body: UiMsg::Closed("done".into()),
+            body: UiMsg::Closed(crate::session::ClosedSession {
+                name: "Claude Code".into(),
+                key: String::new(),
+                message: "done".into(),
+                kept_worktree: None,
+            }),
         });
         assert_eq!(app.message(), Some("done"));
     }

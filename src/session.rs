@@ -327,6 +327,22 @@ pub enum SubmitOutcome {
     Rejected,
 }
 
+/// A worktree that was kept on close because it had uncommitted changes or commits.
+#[derive(Debug)]
+pub struct KeptWorktree {
+    pub worktree: Worktree,
+    pub state: WorktreeState,
+}
+
+/// Outcome of shutting down a session (agent stopped, worktree released).
+#[derive(Debug)]
+pub struct ClosedSession {
+    pub name: String,
+    pub key: String,
+    pub message: String,
+    pub kept_worktree: Option<KeptWorktree>,
+}
+
 /// Worker -> UI messages.
 #[derive(Debug)]
 pub enum UiMsg {
@@ -344,7 +360,7 @@ pub enum UiMsg {
     Error(String),
     /// A closed session finished shutting down (agent stopped, worktree
     /// released). Delivered after the session is gone from the UI.
-    Closed(String),
+    Closed(ClosedSession),
 }
 
 #[derive(Debug)]
@@ -890,6 +906,7 @@ impl Session {
         self.cancel();
         let _ = self.cmd_tx.send(WorkerCmd::Quit);
         let id = self.id;
+        let key = self.key.clone();
         let thread = self.thread.take();
         let worktree = self.worktree.take();
         let name = self.display_title();
@@ -897,17 +914,32 @@ impl Session {
             if let Some(t) = thread {
                 let _ = t.join();
             }
-            let msg = match worktree.map(|w| w.release()) {
-                None => format!("{name} session closed"),
-                Some(Ok(Released::Removed)) => format!("{name} session closed (no changes)"),
-                Some(Ok(Released::Kept { path, branch })) => {
-                    format!("{name} session closed; kept {branch} at {}", path.display())
-                }
-                Some(Err(e)) => format!("{name} session closed; worktree cleanup failed: {e}"),
+            let (message, kept_worktree) = match worktree {
+                None => (format!("{name} session closed"), None),
+                Some(w) => match w.release() {
+                    Ok(Released::Removed) => (format!("{name} session closed (no changes)"), None),
+                    Ok(Released::Kept {
+                        path,
+                        branch,
+                        state,
+                    }) => (
+                        format!("{name} session closed; kept {branch} at {}", path.display()),
+                        Some(KeptWorktree { worktree: w, state }),
+                    ),
+                    Err(e) => (
+                        format!("{name} session closed; worktree cleanup failed: {e}"),
+                        None,
+                    ),
+                },
             };
             let _ = ui_tx.send(Msg {
                 session: id,
-                body: UiMsg::Closed(msg),
+                body: UiMsg::Closed(ClosedSession {
+                    name,
+                    key,
+                    message,
+                    kept_worktree,
+                }),
             });
         });
     }
