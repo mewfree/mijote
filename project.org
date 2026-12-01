@@ -7,138 +7,133 @@
 Reusing subscriptions means driving the official CLIs. Writing our own agent loop would force API-key billing and lose vendor tuning. We own the UX, sessions and worktrees; vendors own the loop.
 
 ** DONE Antigravity entry point
-Official =agy= CLI ships a native ACP stdio server (=agy acp=), configured with =Install::None= in =src/agent/mod.rs= (no third-party adapter). Verified end to end with =mijote ask antigravity= and =session/set_config_option= model switching.
+Official =agy= CLI ships a native ACP stdio server (=agy acp=), configured with =Install::None= in =src/agent/mod.rs= (no third-party adapter).
 
 ** DONE Remove Gemini CLI backend
-Removed the =gemini= entry from =agent::KNOWN= in =src/agent/mod.rs= now that Antigravity (=agy acp=) is supported. Updated =readme.org=, =demo-setup.sh=, and the switcher test in =src/app.rs=.
+Removed =gemini= from =agent::KNOWN= now that Antigravity (=agy acp=) is supported.
 
-* Tasks
+* ACP & backends
 
-** DONE Scaffold crate, Makefile, readme.org, project.org
-** DONE ACP client over stdio
-=src/agent/acp.rs=: spawn, =initialize=, =session/new=, =session/prompt= with streamed =session/update= events and =session/request_permission= callbacks. Tested against a scripted fake agent; real handshake verified against =gemini --experimental-acp=. Try it with =mijote ask <agent> "<prompt>"=.
 ** TODO ACP: authentication
-=session/new= against gemini fails with 401 until the CLI is logged in. Handle =authMethods= from =initialize= and call =authenticate=, or surface a clear "log in with the CLI first" message.
-** TODO ACP: load/resume
-=session/cancel= and =session/set_mode= are done; =session/load= / =session/resume= remain (see "Resume agent context on restore").
-** DONE Managed adapter install
-=src/agent/install.rs=: resolves an agent binary from PATH or =$MIJOTE_HOME= (default =~/.local/share/mijote=), otherwise =npm install --prefix= of a pinned adapter version (claude: =@agentclientprotocol/claude-agent-acp=, codex: =@agentclientprotocol/codex-acp=). =mijote install <agent>= does it explicitly; =mijote ask= does it on first use. Requires Node/npm. Verified: =mijote ask claude= completes a real turn.
-** TODO Verify codex end to end
-Exercise =codex-acp= (needs Codex login or API key).
-** TODO Adapter updates
-Pinned versions drift. Add =mijote update= (or a version check) and decide how to handle a missing Node (download a managed runtime?).
-** TODO Stream-JSON fallback transport (only if an agent lacks an ACP adapter)
-For CLIs without ACP (=claude -p --output-format stream-json=, =codex exec --json=).
-** DONE Session persistence
-=src/store.rs=: one JSON record per session under =$MIJOTE_HOME/sessions/= (agent, cwd, worktree, transcript), written atomically after each prompt and turn end and on quit. On start, records for the current directory are reopened with a fresh agent behind the old transcript (a notice says the agent does not remember it). Closing with =d= deletes the record; quitting keeps it. A missing worktree falls back to the current directory.
-** TODO Resume agent context on restore
-Persisted sessions restart the agent cold. Store the ACP session id and use =session/load= when the agent advertises =loadSession=. Also: restored sessions spawn their agents eagerly at startup; make that lazy (first prompt) so reopening many sessions does not launch many CLIs.
-** DONE Model selection
-=ModelState= in =src/agent/acp.rs= reads the model from =session/new=: the =configOptions= entry with category =model= (what =claude-agent-acp= sends; switched with =session/set_config_option=, announced by =config_option_update=), falling back to the older =models= field (=session/set_model=, =current_model_update=). The header shows the current model, =M= (normal mode, between turns) opens a picker, and each change is logged as a transcript notice. The choice is stored in the session record and re-applied on restore. Agents that advertise no models get a "does not offer model selection" message. Unit-tested against fake agents; the config-option shape was taken from the pinned =claude-agent-acp= source, not a live run. Codex and Gemini not checked.
-** DONE Slash commands: /model
-Insert-mode =/model= opens the model picker; =/model <name>= switches directly (id or display name, case-insensitive; unknown names list the choices). Handled locally in =App::slash_model= because =/model= is a terminal-UI command in Claude Code and not reliable to forward. Anything else, including =/models=, goes to the agent as a prompt.
-** DONE Model effort level
-=EffortState= / =EffortInfo= in =src/agent/acp.rs= parses the ACP =thought_level= config option from =configOptions= (matching =category: "thought_level"= or fallback ids =thought_level= / =effort= / =reasoning_effort=, supporting flat and grouped options plus descriptions) and switches it via =session/set_config_option=. =AcpClient::set_model=, =AcpClient::set_effort=, and =config_option_update= (=Event::ConfigOptionsUpdated=) all reconcile both model and effort state so switching to a model with different or no effort levels updates or clears the picker cleanly. =src/session.rs= and =src/store.rs= persist =effort= (backwards-compatible via =#[serde(default)]=) and re-apply model then effort on restore. In the TUI (=src/app.rs=, =src/ui/mod.rs=), the header displays =· effort: <name>=, =leader + e= opens the effort picker modal (=Mode::Effort=), =/effort= / =/effort <level>= works locally in insert mode, and =mijote ask --effort <level>= sets effort before prompting.
-** DONE ACP / TUI: session modes
-=SessionModeState= / =SessionModeInfo= in =src/agent/acp.rs= parses ACP session modes from both =configOptions= (=category: "mode"= or fallback =id: "mode"=, flat or grouped options with descriptions, switched via =session/set_config_option= and synced via =config_option_update=) and the legacy =modes= field (=currentModeId= / =availableModes=, switched via =session/set_mode= and updated via =current_mode_update= / =Event::ModeChanged=). =src/session.rs= and =src/store.rs= persist =mode= (backwards-compatible via =#[serde(default)]=) and re-apply it on restore or from =App.default_mode= (matching id or name case-insensitively). In the TUI (=src/app.rs=, =src/ui/mod.rs=), the header and usage modal show =· mode: <name>= (colour-coded for auto/bypass, plan, and accept-edits modes), =Shift+Tab= (=BackTab=) cycles modes directly in Normal or Insert mode, =leader + o= opens the mode picker modal (=Mode::SessionModes=), and =/mode= / =/mode <name>= works locally in insert mode (with =/= autocomplete). =mijote --mode <mode>=, =mijote tui --mode <mode>=, and =mijote ask --mode <mode>= set the starting mode from the CLI.
-** DONE Slash commands: agent-advertised
-=AvailableCommand= and =Event::AvailableCommands= in =src/agent/acp.rs= parse =available_commands_update= notifications (and optional =availableCommands= on =session/new=), including =name=, =description=, and =input.hint=. =AcpClient::poll_updates= drains unsolicited =session/update= notifications between turns in =src/session.rs= so agents that emit =available_commands_update= immediately after =session/new= (like =claude-agent-acp=) populate =Session.commands= before the first prompt. In =src/app.rs= and =src/ui/mod.rs=, typing a leading =/= in insert mode opens a floating autocomplete popup (=SlashPopup= / =render_slash_popup=) above the prompt box listing local built-ins (=/model=, =/effort=, tagged =local=) alongside deduplicated agent-advertised commands with fuzzy name and description matching, live updates when commands arrive, =↑/↓= or =C-p/C-n= navigation, =Tab= completion, =Enter= to run (or complete args when a command advertises an =input.hint= on a prefix match), and =Esc= to dismiss.
-** DONE Prompt: =@= file mentions
-=src/files.rs= lists workspace files via =git ls-files= (falling back to a bounded directory walk outside git repos), fuzzy-matches queries, and expands =@path= / =@"path with spaces"= mentions into ACP =PromptBlock=s. Typing =@= in insert mode opens a floating autocomplete popup above the prompt box (=↑/↓= or =C-p/C-n= to move, =Tab=/=Enter= to insert, =Esc= to dismiss). =AcpClient::initialize= reads =agentCapabilities.promptCapabilities.embeddedContext= and =session.rs= / =mijote ask= send small UTF-8 files as ACP =resource= blocks when supported, falling back to =resource_link= for larger/binary files or agents without =embeddedContext= (leaving non-existent =@tokens= untouched as plain text).
-** TODO Session model: tasks and history browser
-Task -> session(s) grouping, and a way to list and reopen records saved from other directories or closed sessions.
-** DONE Git worktree per task
-=src/worktree.rs=: each session gets branch =mijote/<agent>-<n>= in a worktree under =$MIJOTE_HOME/worktrees/<repo>/=, based on the repo's =HEAD=. Outside a git repo (or with no commits) the session falls back to the current directory with a notice. On =d= close or quit, an untouched worktree and branch are deleted; one with changes or commits is kept and reported. Shells out to =git=. Verified in a pty against a real repo.
-** DONE Worktrees: optional
-=n= opens the picker for an isolated session (worktree, as before); =N= opens it for a session that runs directly in the current directory and branch (no worktree, nothing to clean up). Picker title says which. Still TODO: a config default once =src/config.rs= exists.
-** DONE Worktrees: prompt to delete kept worktrees on exit
-=Worktree::remove= in =src/worktree.rs= force-removes a worktree and deletes its branch even when dirty or ahead, and =Released::Kept= now carries =State=. =UiMsg::Closed= in =src/session.rs= carries =ClosedSession= (with optional =KeptWorktree=), =Store::clear_worktree= in =src/store.rs= drops stale worktree metadata on saved records when deleted, and =tui= / =prompt_kept_worktree= in =src/main.rs= keep auto-deleting clean/untouched worktrees while prompting =[y/N]= on interactive exit for any worktree with uncommitted changes or commits (defaulting to keep on Enter, EOF, or non-TTY stdin).
+Handle =authMethods= from =initialize= and call =authenticate=, or surface a clear "log in with the CLI first" message when =session/new= fails with auth errors.
+
+** TODO ACP: resume agent context and lazy restore
+Store the ACP session id in =store::Record= and call =session/load= (or =session/resume=) when advertised so =--resume= restores live agent context instead of starting cold. Also spawn restored agents lazily on first prompt rather than eagerly at startup.
+
+** TODO Verify Codex end to end
+Exercise =codex-acp= against a real Codex login/API key and verify model, effort, session mode, and usage reporting parity with Claude Code and Antigravity.
+
+** TODO Adapter updates and Node handling
+Add =mijote update= (or a startup version check) for pinned npm adapters, and decide how to handle a missing Node runtime cleanly.
+
+** TODO Custom ACP agents in config
+Allow registering arbitrary ACP-speaking binaries (with custom args/env) in =config.toml= without recompiling =agent::KNOWN=.
+
+** TODO ACP: MCP server pass-through
+Forward configured MCP servers in =session/new= (=mcpServers=) so one MCP configuration can be shared across Claude, Codex, and Antigravity.
+
+** TODO Stream-JSON fallback transport (if needed)
+Only if adding a CLI without an ACP adapter (=claude -p --output-format stream-json=, =codex exec --json=).
+
+* Sessions & worktrees
+
 ** TODO Worktrees: review and merge flow
-Show the session branch's diff/commits in the TUI; actions to merge, cherry-pick, open a PR, or discard. Today kept branches are only reported on close.
-** TODO Worktrees: start from the dirty tree (optional)
-Worktrees branch from =HEAD=, so uncommitted work in the main checkout is invisible to the agent. Offer =git stash create= as the base, or warn when the main tree is dirty.
+In-TUI viewer for the session branch's diff and commit log, with actions to merge, rebase/squash, cherry-pick, open a PR (=gh pr create=), or discard.
+
+** TODO Worktrees: start from dirty tree or chosen base ref
+Warn when the main checkout has uncommitted changes, and optionally carry them into a new worktree (e.g. via =git stash create=) or choose a base branch/ref.
+
 ** TODO Worktrees: crash cleanup and hung agents
-A crashed mijote leaves worktrees behind (=mijote cleanup= / =git worktree prune=). Closing waits for the agent thread; a hung agent keeps its worktree (safe, but never reported).
-** DONE TUI shell (ratatui)
-Sidebar of sessions, transcript pane, prompt line, permission modal, new-session picker (=n=). One worker thread per session owns its ACP client; =session/cancel= goes through a =CancelHandle= so it works mid-turn. Files: =src/app.rs= (state, keys), =src/ui/mod.rs= (rendering), =src/session.rs= (model + worker). Verified in a pty against a real Claude turn.
-** DONE TUI: visual redesign
-=src/ui/mod.rs= only. Palette constants (ANSI accent, one 256-colour grey); sidebar of two-row session cards (status glyph, agent, branch or live state, accent bar on the selection) with a wordmark and key footer; header strip with agent, branch and status; transcript without a box, hand-wrapped so every line keeps its gutter (user =▎=, thoughts =┊=, code fences =▏=, tool calls =✓ ✗ ○= grouped without gaps); rounded prompt box with placeholder; NORMAL/INSERT/PICK badge and bold-key hints in the status bar; rounded modals with hints on the bottom edge; welcome screen. =locate= follows the new geometry (cards are 2 rows, 2-row head).
-** DONE TUI: floating session switcher
-The always-on sidebar is gone; the transcript uses the full width. =s= or =Tab= (normal mode) opens a floating list of sessions (status glyph, agent, branch or live state); =j/k=, =1-9=, =Enter= switch, =Esc= cancels. The header shows a badge when a background session needs permission. Mouse hit-testing lost its session region. Supersedes the sidebar parts of the redesign and of the "sidebar labels and attention" / "rename" tasks below, which now apply to the switcher.
-** DONE TUI: multi-line input and vim editing
-Shift+Enter (also Alt+Enter, Ctrl+J) inserts a newline; the prompt box grows to 6 rows. Shift+Enter needs a terminal with the kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2, recent Alacritty); elsewhere use Alt+Enter or Ctrl+J.
-The prompt is now an =Editor= (=src/editor.rs=, hand-rolled, no ui deps) with a cursor. Normal mode edits it vim-style: =h l j k 0 ^ $ w b e gg G=, operators =d c y= + motion (doubled for lines), =x X D C s S r=, =i a I A o O=, =p P=, counts, =u= / =C-r=. Insert mode: arrows, Home/End, Delete, =C-w=, =C-u=. Not covered: text objects, =f/t=, dot repeat, visual mode, named registers.
-App-level commands moved behind a leader key (=Space= in normal mode, =C-a= in normal or insert mode): =n N d M s j/k g/G m q=, so =dd= in the prompt can no longer close the session. With no session open there is no prompt, so those keys work without the leader. =Tab= (switcher), =Enter= (insert), PgUp/PgDn stay direct. Arrows move the prompt cursor; use leader + arrows or PgUp/PgDn to scroll the transcript.
-Unit-tested; not driven in a real terminal yet. Click does not place the cursor.
-** DONE TUI: bracketed paste
-Bracketed paste is enabled in =main.rs=; =App::handle_paste= inserts the text at the cursor in insert mode (ignored elsewhere), so pasted newlines no longer submit the prompt. CRLF/CR become =\n=, tabs four spaces, other control chars are dropped. Pastes over 3 lines or 500 chars show as =[Pasted text #1 +12 lines]= and are expanded when the prompt is sent (an edited or deleted placeholder is left as typed). Not covered: image paste, pasted file paths, Normal-mode paste. Unit-tested; not driven in a real terminal.
-** DONE TUI: markdown rendering
-Agent messages render through =ui/markdown.rs= (pulldown-cmark): headings, bold/italic/strikethrough, inline and fenced code, bullet/numbered/task lists, block quotes, rules, links (destination shown after the text). Wrapped to the transcript width with hanging indents. Tables and syntax highlighting are not handled; tables show as plain text.
-** DONE TUI: improve markdown link rendering
-=src/ui/markdown.rs= no longer dumps noisy inline =(url)= suffixes after links. Web links with distinct labels get deduplicated compact =[n]= markers and a wrapped reference list at the bottom of the message (while bare/matching URLs emit no redundant footnote); =file://= links strip raw =file://= paths, format =#L10-L20= fragments as compact =:10-20= suffixes, and relativize references against the session working directory. Empty link labels, inline code inside links, and nested image links are handled cleanly, and =src/ui/mod.rs= + =src/main.rs= overlay clickable OSC 8 terminal hyperlinks (=write_osc8_links=) over visible transcript links while preserving cell styles and suppressing overlays when a modal is open.
-** DONE TUI: tool call detail
-=ToolContent= in =src/agent/acp.rs= parses text, terminal output, and diff blocks from ACP =tool_call= and =tool_call_update= (=content= and optional =title=). =Entry::Tool= in =src/session.rs= stores =detail= with =#[serde(default)]= so older session records stay readable, and =tool_call_update= replaces =detail= when non-empty while preserving it across status-only updates. =src/ui/mod.rs= renders tool diffs (path header, compact line diff in red/green/dim, capped at 16 lines) and text output (dim =│= gutter, capped at 10 lines) beneath tool rows with =▾=/=▸= indicators; =leader + t= in =src/app.rs= toggles =show_tool_details= (expanded by default).
-** DONE TUI: rename sessions, show worktree state
-=leader + r= (or =r= inside the session switcher to rename the highlighted session) opens a rename modal (=Mode::Rename=); labels persist in =store::Record= (backwards-compatible via =#[serde(default)]=) and empty input clears the custom name. =Session::refresh_worktree_state= tracks live dirty (=*=) and ahead (=+N=) counts from =Worktree::state()=, refreshed on spawn/restore, turn completion, switcher open, and session switch, and displayed beside the branch in both the header and the switcher.
-** DONE TUI: mouse mode
-Mouse capture is on by default: wheel scrolls the transcript, a click on a sidebar row selects that session, a click on the prompt box enters insert mode. =m= (normal mode) toggles capture off so the terminal's own text selection works. Hit-testing lives in =ui::locate= beside the layout; modals (picker, permission, confirm) ignore the mouse.
-** DONE TUI: mouse text selection and copy
-Left-drag over the transcript highlights text (reverse video) and copies it on release. Positions are kept in transcript content coordinates (=src/selection.rs=), so the highlight follows the text when scrolling; dragging past the top or bottom edge scrolls. A click or key press clears it. Copy goes through =src/clipboard.rs=: OSC 52 (works over ssh in iTerm2, kitty, WezTerm, Ghostty, tmux with =set-clipboard on=) plus =pbcopy= on macOS for Terminal.app. Selection is by line, so gutter glyphs (=▎=, =┊=) are copied with the text. Not verified in a live terminal.
-** DONE TUI: transcript scrolling and search
-PgUp/PgDn (also in insert mode), =g=/Home top, =G=/End follow, wheel, and half-page =Ctrl-u=/=Ctrl-d= scrolling (in Normal mode with a session open and no modal, or behind the leader key; =Ctrl-d= still quits everywhere else — Insert mode, modals, and with no sessions open). =/= (and leader + =/=) opens live case-insensitive transcript search (=Mode::Search=) with highlighted matches, status-bar match counter, =Enter= to keep highlights and return to Normal mode, =n=/=N= to cycle matches and scroll them into view, and =Esc= to clear.
-** DONE TUI: start on a new session by default
-On startup, mijote no longer auto-restores saved sessions; instead it immediately opens a new session in the current directory (no worktree) using the first installed backend (=agent::default_agent=, falling back to Claude Code). Pass =--resume= / =-r= to reopen saved sessions for the current directory.
-** DONE TUI: default to agent used in previous conversation
-On startup, =App::open_default_session= picks the agent used in the previous conversation instead of always falling back to the first installed backend (Claude Code). =Store::save_last_agent= records the agent id in =$MIJOTE_HOME/sessions/last-agent= whenever a prompt is sent (so closing a session with =d= or quitting with multiple sessions does not lose it); =Store::last_agent= reads that file, falls back to the newest saved session record across all directories for existing users, and =App::default_agent= falls back to =agent::default_agent= if none is recorded or the agent is no longer known.
-** DONE TUI: open the picker when there is no session
-When all sessions are closed (or =--resume= finds none): (1) =i=/=Enter= in normal mode opens the new-session picker in the current directory (=open_picker(false)=) instead of being a no-op (and closing the last session returns to normal mode); (2) =open_picker= (via =open_picker_with=) spawns the single candidate agent directly and skips =Mode::Picker= when only one agent is available. Updated the welcome screen, prompt placeholder, and status bar hints to advertise =i= / =Enter=.
-** DONE TUI: Ctrl-D quits
-=Ctrl-D= sets =should_quit= from Insert mode, modals (permission/confirm/picker/model/switcher/search), and when no sessions are open (same path as idle =Ctrl-C=). Resolved with =Ctrl-u/d= half-page scroll: in Normal mode with a session open and no modal (or after the leader), =Ctrl-d= scrolls down half a page.
-** DONE TUI: working indicator
-Running turns show an animated spinner in the sidebar and a trailing =working… 12s= line in the transcript (=Session.turn_started=); a pending permission shows =waiting for your permission=. A long silent turn no longer looks hung.
-** DONE TUI: confirm destructive actions
-=q= (while any agent is mid-turn) and =d= (running or non-empty session) open a y/n confirm modal. Normal-mode =Esc= no longer cancels the turn; use =Ctrl-C=. =Ctrl-D= still quits immediately.
-** DONE TUI: context-aware status bar
-Key hints depend on state (idle, running, scrolled, insert, confirm); cwd is shown only when it fits.
-** DONE TUI: sidebar labels and attention
-Applied to the floating session switcher and header: every session shows its custom label (=<label> · <agent>=) or worktree branch alongside the agent name regardless of run state so parallel sessions are always distinguishable. Background =TurnDone= sets =Session.attention= (cleared when switching to the session) and both background =TurnDone= and =Permission= ring the terminal bell (=\x07= via =App.pending_bell=). The header shows high-contrast =◆ N waiting= and =★ N done · s switch= badges; the switcher highlights =◆ needs permission= and =★ done= rows.
-** DONE TUI: richer permission modal
-=PermissionRequest= in =src/agent/acp.rs= now parses =toolCall.kind=, =rawInput= commands/paths, =locations= (with line numbers), =content= diffs (=PermissionDiff=), and fallback preview text. =App::handle_permission_key= adds =a= (prefer =allow_once=, else =allow*=) and =r= (prefer =reject_once=, else =reject*=, else cancel turn) alongside =1-9= and =Esc=. =render_permission= displays the kind badge, locations, =$ command= lines, colorized/capped diff previews, deduplicated human-readable option labels, =[a]=/=[r]= badges, and dynamic modal sizing.
-** DONE ACP / TUI: interactive agent questions
-=AcpClient::initialize= advertises =clientCapabilities.elicitation.form: {}= (the ACP form-elicitation surface used by =claude-agent-acp= for =AskUserQuestion= and refusal-fallback prompts, as well as MCP form elicitations) and =AcpClient::call= dispatches =elicitation/create= into =ElicitationRequest= (supporting single-select, multi-select, text, boolean, and numeric fields, keeping indexed =question_<n>= / =question_<n>_custom= fields in numeric order) and replies with =accept= / =decline= / =cancel=. =Session= adds =Status::AwaitingQuestion= and =UiMsg::Question= (background bell + =◆ N waiting= header badge + =◆ needs answer= switcher state; =cancel()= answers =cancel= cleanly). =src/app.rs= + =src/ui/mod.rs= render an interactive rounded question modal (=↑/↓= or =j/k= to move, =Space=/=1-9= to pick/toggle, =Tab=/=S-Tab= between fields including custom "Other" text inputs, =Enter= to advance/submit with required & numeric validation, =d= to decline/skip, =Esc= to cancel), and =mijote ask= prompts on stdin.
-** DONE TUI: picker shows install/login state
-=agent::install::status= (=AgentStatus=: =Ready=, =NeedsLogin=, =NeedsInstall=, =Missing=) runs a fast local check (binary presence plus conservative env/config-path existence markers, without reading secret contents or spawning subprocesses). =App::open_picker= caches statuses in =App.picker_status=, and =render_picker= renders right-aligned colour-coded badges (=● installed=, =○ needs login=, =↓ will install=, =✗ not installed=).
-** DONE TUI: persistent notices and help overlay
-Status-bar notices now carry a 4-second TTL (=Notice= with =App::set_message=, =App::message=, and =App::tick= called from the event loop) instead of being wiped on the next key press or paste, staying visible until expired or replaced. =?= in normal mode (with no pending vim operator) and =leader + ?= from normal or insert mode open a =Mode::Help= rounded modal listing vim prompt, leader command, and session/scroll keys (=Esc=, =q=, or =?= closes it); status bar hints include =? help= and show a =HELP= badge while open.
-** TODO TUI: vim mode support
-Normal/Insert/Picker modes exist but the keys are ad hoc. Make it a real vim-style layer: motions and operators in the prompt (=h/l/w/b/0/$=, =x=, =dd=, =cw=, =u=), =a/A/I/o= to enter insert, =Ctrl-u/d= half-page in the transcript, =g=/=G=. Likely builds on the tui-textarea task; make it configurable (vim vs. plain) once config exists.
+Add =mijote cleanup= (=git worktree prune= + orphaned =mijote/*= branch cleanup) for post-crash leftovers, plus a timeout/force-kill path when closing a hung agent thread.
+
+** TODO Session model: tasks and history browser
+Group multiple sessions under a task, and add a modal to browse, search, and reopen closed sessions or records from other directories.
+
+** TODO Session fork and agent handoff
+Fork an active session/worktree to explore an alternative approach, or hand off an existing worktree to a different agent (carrying a summary/transcript excerpt) — also useful as a =/handoff= escape hatch when context fills up.
+
+** TODO Transcript export
+Export the current session transcript to clean Markdown (=/export [path]= or leader key, optionally excluding thoughts/tool noise) for PR descriptions or notes.
+
+** TODO External shell and =$EDITOR= escape
+Suspend/resume the TUI to drop into a subshell inside the session's worktree (e.g. =leader + !=) or compose long prompts in =$EDITOR=.
+
+* TUI & editor
+
+** TODO Editor: vim completeness and plain mode
+Add missing vim motions/operators (=f/t/F/T= + =;/,=, text objects =iw/aw/i"/i(=, dot repeat =.=, visual mode), click-to-place cursor in the prompt box, normal-mode paste, and a configurable plain (non-vim) editing mode.
+
+** TODO Transcript copy: strip gutters and keyboard yank
+Strip transcript gutter glyphs (=▎=, =┊=, =▏=) when copying via mouse drag selection, and add keyboard copy shortcuts (e.g. yank last agent message or pick a fenced code block).
+
+** TODO Markdown: tables and syntax highlighting
+Render GFM tables cleanly instead of plain text, and add lightweight syntax highlighting for fenced code blocks in =src/ui/markdown.rs=.
+
+** TODO Split-pane view for parallel sessions
+Optional side-by-side split on wide terminals to watch two sessions concurrently without toggling the switcher.
+
+** TODO Desktop notifications for background sessions
+Emit OSC 9 / OSC 777 / Kitty notifications (configurable, beyond terminal bell) when a background session finishes a turn or waits for permission/input.
+
+** TODO Session-scoped permission rules
+Allow approving a tool kind or command prefix for the remainder of a session (or via config allowlists) to reduce repetitive prompts without enabling full bypass mode.
+
+* Orchestration & workflow
+
 ** TODO Parallel runs and cross-agent comparison
-Same prompt to N agents, compare resulting diffs.
+Send the same prompt to N agents in separate worktrees, monitor progress together, and compare resulting diffs to pick or merge the winner.
+
+** TODO Agent-reviews-agent workflow
+One command to launch a second agent on a session's branch diff (e.g. Codex reviewing Claude's worktree) and surface its findings cleanly.
+
+** TODO Prompt templates and project snippets
+Load reusable named prompts from =~/.config/mijote/prompts/= or repo =.mijote/prompts/= and expose them via =/= autocomplete so custom workflows work across every agent.
+
+* Config & engineering
+
 ** TODO Config (=~/.config/mijote/config.toml=)
-Enabled agents, binary paths, default permissions.
-** DONE README demo recording
-=demo.tape= (VHS), =demo-setup.sh= (throwaway git repo, =MIJOTE_HOME=, fake agents on =PATH=) and =demo-agent.py= (scripted ACP agent, no subscription used). =make demo= builds release and records =demo.gif=.
-** DONE TUI: ASCII logo on the welcome screen
-=render_logo= in =src/ui/mod.rs= draws a small pot with a face and the name at the top-left of the main pane (welcome screen and empty sessions). Static; no animation yet. The empty-session hint no longer says "press i" when already in insert mode.
-** DONE TUI: collapsible thoughts and tool trace
-Contiguous =Entry::Thought= and =Entry::Tool= runs in =src/ui/mod.rs= are grouped into collapsible trace blocks that default to a compact summary line (=▸ ┊ thought (N lines)=, =▸ ✓ thought · 3 tools (read, edit, execute)=, or =▸ ✗ … · N failed= when any tool fails; single detail-free tools stay a plain row). While a turn is actively running, the trailing trace block displays a 1-line live pulse for the active tool or latest streaming thought line and folds cleanly once the turn moves on. =App.show_trace= (default =false=) toggles full expansion globally via =Ctrl-o= (Normal or Insert) or =leader + t= (with a =· full trace= header badge and dynamic =^O details=/=^O compact= status hint), while =App.trace_overrides= + =App.trace_toggles= let mouse clicks on any =▸=/=▾= row expand or collapse that individual block without affecting drag-to-copy selection.
-** DONE TUI: prompt history
-=Up=/=Down= (in Insert and Normal mode) and =k=/=j= (in Normal mode with no pending vim operator/count) step backward/forward through previously submitted prompts when the cursor is on the first/last line of the prompt box, while still moving vertically inside multi-line prompts and preserving vim operators (=dk=, =dj=, =rk=, =rj=, counts) and open slash/mention popups. Stepping back lands on the first line and stepping forward lands on the last line so repeated presses move cleanly across multi-line history entries; stepping past the newest entry restores the unsent draft (text, cursor position, and collapsed pastes), and editing a recalled prompt detaches navigation so =Down=/=j= never clobbers edits. History deduplicates consecutive duplicates, persists atomically in =$MIJOTE_HOME/sessions/prompt-history= (=Store::load_history= / =Store::save_history=, capped at 500 entries), and seeds from restored session transcripts when no history file exists yet.
-** DONE TUI: per-project prompt history
-=store::project_root= resolves the canonical project identifier from =cwd= via =git rev-parse --git-common-dir= (so subdirectories and linked worktrees share the repo's history, falling back to canonicalized =cwd= outside git). =Store::load_history= and =Store::save_history= store one atomic JSON file per project under =$MIJOTE_HOME/sessions/history/<slug>-<fnv1a64>.json= (capped at 500 entries each, ignoring any legacy global =prompt-history= file so prompts never leak across projects, and preventing concurrent instances in different projects from overwriting each other). =App= computes =project= once at startup in =App::new=.
-** DONE ACP / TUI: context window and token usage display
-=UsageUpdate=, =CostInfo=, and =TokenUsage= in =src/agent/acp.rs= parse ACP =usage_update= notifications (=used=, =size=, optional =cost=) and =session/prompt= response =usage= token breakdowns (=totalTokens=, =inputTokens=, =outputTokens=, =thoughtTokens=, =cachedReadTokens=, =cachedWriteTokens=), with =AcpClient::usage= caching updates across turns and model/effort switches. =SessionUsage= in =src/session.rs= tracks live occupancy, preserves cumulative cost across costless mid-turn updates, and reflects post-compaction drops. In =src/ui/mod.rs= and =src/app.rs=, the prompt box top border renders a right-aligned, width-adaptive context gauge (=ctx ███░░░░░ 42% · 84k/200k · $0.14=, falling back to =tok 12k= when window size is unknown, colored green <60%, yellow 60–79%, bold red ≥80%), the session switcher shows a compact =ctx 42%= badge, and =leader + u= opens a =Mode::Usage= breakdown modal (window bar, used/remaining tokens, cost, and cache-hit/token stats). =mijote ask= also prints a compact =context:= summary to stderr when reported.
-** DONE ACP / TUI: Claude prompt cache TTL and expiration indicator
-=AcpClient::new_session_with_meta= in =src/agent/acp.rs= passes =_meta.claudeCode.emitRawSDKMessages= filtered to =assistant= and =result= messages for Claude sessions (=spec.id == "claude"= in =src/session.rs=), and handles =_claude/sdkMessage= extension notifications in both =call= and =poll_updates= via =parse_claude_sdk_cache= (skipping subagent messages with non-null =parent_tool_use_id= and detecting =CacheTtl::OneHour= vs =CacheTtl::FiveMinutes= from =usage.cache_creation.ephemeral_*_input_tokens=, plus refreshing the timer on pure cache reads). =CacheState= / =CacheStatus= in =src/session.rs= tracks warm countdown, TTL expiration, and immediate invalidation on model switches. =src/ui/mod.rs= shows live =cache 4m12s= / =cache 54m= / =cache expired= / =cache cold= on the prompt box top border (degrading gracefully on narrow terminals and warning yellow under 60s or once expired) and adds a =prompt cache= row to the =leader + u= usage modal.
-** DONE TUI: wrap long lines in question modal
-=render_question= in =src/ui/mod.rs= now wraps all question modal text to display columns (respecting narrow terminals =< 48= cols) instead of truncating or clipping: field titles wrap with the required =*= marker attached cleanly, =SingleSelect=/=MultiSelect= option labels and descriptions wrap with hanging indents (keeping short =label — desc= inline when it fits on one line, and highlighting every wrapped row of the focused option), =Text=/=Number= inputs and placeholders wrap across multiple lines via =wrap_input= with accurate cursor placement, validation errors wrap cleanly, and vertical scrolling keeps all wrapped rows of the focused option or text cursor in view.
-** DONE TUI: declutter chrome and add delayed which-key leader popup
-Slimmed the top header in =src/ui/mod.rs= to 1 row (dropping the horizontal divider rule, ="current directory"=, ="idle"=, redundant =effort:= / =mode:= prefixes, and repeated =· s switch= / =· G follows= suffixes), measured right-side badges first so left content truncates cleanly with =…= without overlapping, and removed the duplicate empty-session ="press i"= banner above the prompt box. Replaced the always-on command bar in =render_status= with a quiet, clignote-inspired single status row showing the mode pill, =~/…= abbreviated cwd, multi-session (=[N/M sessions]=) and =[mouse off]= indicators, active search/notices when relevant, and a subtle right-aligned =? help= cue. Added a 350ms delayed floating which-key popup (=App.leader_hint= / =App.leader_due= in =src/app.rs=, =render_leader_popup= in =src/ui/mod.rs=) anchored above the status bar with width-adaptive 3/2/1-column grouped commands (=session=, =agent=, =view=) so fast typists never see a flash and all commands remain readable on any terminal width.
-** DONE ACP / TUI: queue or send messages immediately while busy
-=src/agent/acp.rs= detects native ACP steering support via =InitializeResponse._meta.steering.supported=, adds =SteerHandle= + unified =Inbound= channel dispatch so =AcpClient::call= sends =_session/steering= (with =_meta.steering.idleBehavior: "promptRequired"=) mid-turn without polling, drains any racing steer responses before =prompt_blocks= returns, and emits =Event::SteerPromptRequired= / =Event::SteerFailed= fallbacks. =src/session.rs= adds per-session FIFO =Session.queue= plus =queue_prompt=, =send_now=, =send_next_queued=, =pop_last_queued=, and =clear_queue=: prompts queued while =Starting= or mid-turn drain automatically on =Ready= and =TurnDone(EndTurn)=; =send_now= injects via =_session/steering= when supported (falling back cleanly without duplicating =Entry::User= on =promptRequired= or RPC errors) or cancels the running turn and prepends to the front of the queue (suppressing =stopped: Cancelled=); explicit =Ctrl-c= cancels the turn and pauses any queued prompts instead of auto-dispatching them. In =src/app.rs= and =src/ui/mod.rs=, =Enter= queues while busy/starting (and resumes a paused queue when empty + idle), =Ctrl-Enter= / =Ctrl-s= sends immediately (or promotes the front queued message when empty), =Up= (on empty input) pops the last queued message back into the editor, and =Ctrl-x= / =leader + x= clears the queue. A compact queued-messages tray renders above the prompt box (capped at 4 rows with overflow, multi-line =↵= preview, interrupting/paused/starting states, and synchronized mouse hit-testing), the prompt bottom border shows contextual queue/steer/send-now hints, the session switcher displays queued counts, and background attention/bell only fires once a session finishes draining its queue.
-** DONE TUI: combine "Other" custom answer as an inline question option
-=pair_question_fields= / =QuestionItem= in =src/app.rs= folds any optional =<key>_custom= =FieldKind::Text= companion field (such as =claude-agent-acp='s =question_<n>_custom= "Other" field) into its parent =SingleSelect= / =MultiSelect= field as the final inline option instead of rendering a separate form field (leaving unpaired or required =*_custom= fields standalone). =QuestionDraft= / =FieldDraft= handle typing, pasting, =Backspace=/=Ctrl-u=, =Space= toggling, and =↑/↓= exit while focused on inline "Other", submitting only =<key>_custom= when "Other" is chosen on a =SingleSelect= (mutually exclusive with preset picks) and sending both selected presets and =<key>_custom= additively on a =MultiSelect=. =render_question= / =push_inline_other_option= in =src/ui/mod.rs= render "Other" inline as option =N= with a compact placeholder when idle, a wrapped =›= input and cursor when focused or populated, and context-aware bottom hints (omitting =Tab field= on single-question modals); =mijote ask= in =src/main.rs= also lists "Other" as option =N= on stdin.
-** DONE ACP / TUI: compact uncached token indicator on the prompt border
-=TokenUsage::uncached_input_tokens=, =TokenUsage::total_input_tokens=, and =TokenUsage::input_includes_cached= in =src/agent/acp.rs= compute non-cache-hit input tokens across both exclusive-input agents (Anthropic / =claude-agent-acp=: =input_tokens + cached_write_tokens=) and inclusive-input agents (OpenAI / Gemini: =input_tokens - cached_read_tokens=), returning =None= when no cache fields are reported. =parse_claude_sdk_usage= emits =Event::LiveUsage= from main-conversation =_claude/sdkMessage= =assistant= frames (ignoring subagents) so =SessionUsage::apply_live_tokens= in =src/session.rs= updates mid-turn uncached counts (deduplicated by provider =message.id=, preserved across turn start until the first live frame, and finalized by =Event::TurnUsage=). =prompt_usage_title= in =src/ui/mod.rs= renders a compact =uncached <N>= badge beside the context gauge and cache countdown (highlighting large cache misses =≥ 10k= and =≥ 50%= of input in yellow, and degrading gracefully on narrow terminals), while =render_usage_modal= adds an =uncached= row and uses =total_input_tokens()= for the cache-hit percentage.
-** DONE ACP / TUI: paste images
-=PromptBlock::Image= and =AcpClient::supports_image= in =src/agent/acp.rs= parse =agentCapabilities.promptCapabilities.image= during =initialize= and serialize ACP =image= content blocks (=type: "image"=, base64 =data=, =mimeType=, optional =uri=). =src/clipboard.rs= adds =ClipboardImage= and =read_image= (macOS JXA/AppKit checking =public.file-url= before =public.png=/=jpeg=/=gif=/=webp=/=tiff=/=heic=/=bmp= to avoid Finder thumbnail icons; Linux =wl-paste= / =xclip=). =src/files.rs= adds =ImageAttachment=, magic-byte sniffing (=PNG=/=JPEG=/=GIF=/=WebP=), macOS =sips= conversion for TIFF/BMP/HEIC files, =parse_pasted_image_paths= (handling quoted, backslash-escaped, =file://=, =~/=, unescaped-space, and multi-file drag-and-drop pastes), and =expand_prompt= (also embedding =@=-mentioned image files when =supports_image= is true and falling back to =ResourceLink= for file-backed images when unsupported). =Session= (=src/session.rs=) carries =QueuedPrompt= (text + image placeholders) across turns, queues, steering/fallbacks, and =Up= queue-editing pops. In =src/app.rs=, =src/main.rs=, and =src/ui/mod.rs=, =Ctrl-v= / =Alt-v= (Insert mode), =leader + v= (anywhere), empty bracketed pastes, and dropped/pasted local image file paths attach =[Image #N]= placeholders (preserved across prompt history drafts and omitted if deleted before submit), show an accent =N image(s)= badge on the prompt box top border, update the leader popup and help modal, and add =-i= / =--image= to =mijote ask=.
+Enabled/custom agents, binary paths, default agent/model/effort/mode, default worktree vs. cwd behavior, editor mode (vim vs. plain), permission defaults, notifications, and optional repo-local =.mijote.toml= overrides.
+
+** TODO Modularize large source files
+Split =src/app.rs=, =src/ui/mod.rs=, =src/agent/acp.rs=, and =src/session.rs= into focused submodules to keep iteration fast and prepare for lifting the UI-independent core crate.
+
+** TODO Headless CLI ergonomics
+Add =--json= output and stdin piping to =mijote ask=, plus =mijote status= / =mijote list= to inspect saved sessions and kept worktrees from the shell.
+
+* Completed
+
+** DONE Scaffold and demo
+Crate, =Makefile=, =readme.org=, =project.org=, and scripted VHS demo (=demo.tape=, =demo-setup.sh=, =demo-agent.py=, =make demo=).
+
+** DONE ACP transport and managed adapters
+Stdio ACP client (=src/agent/acp.rs=: initialize, session/new, prompt streaming, cancel, permissions, elicitation, native steering), pinned npm adapter install (=src/agent/install.rs= for Claude Code & Codex; native =agy acp=), and fast local install/login badges in the agent picker.
+
+** DONE Session persistence and startup defaults
+Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopen, fresh cwd session on startup using the last-used agent (=last-agent=), direct picker / auto-spawn when empty, and per-project prompt history (=sessions/history/=).
+
+** DONE Git worktrees
+Optional per-session worktrees (=leader + n=, branch =mijote/<agent>-<n>= under =$MIJOTE_HOME/worktrees/<repo>/=) or current directory (=leader + N=), live dirty (=*=) / ahead (=+N=) indicators, auto-removal of untouched worktrees, and interactive =[y/N]= delete prompt on exit for kept worktrees.
+
+** DONE Models, effort levels, and session modes
+ACP =configOptions= and legacy fallbacks for model, =thought_level=/effort, and session mode; TUI pickers (=M=, =e=, =o=), =Shift-Tab= mode cycling, local =/model=, =/effort=, =/mode= commands, CLI flags (=--effort=, =--mode=), and persisted restore.
+
+** DONE Slash commands, =@= file mentions, and image paste
+Agent-advertised slash command autocomplete popup; =@path= fuzzy file mention popup with ACP =resource= / =resource_link= expansion (=src/files.rs=); clipboard (=Ctrl-v=/=Alt-v=/=leader + v=), drag-and-drop path, and =mijote ask -i= image attachments (=PromptBlock::Image=).
+
+** DONE Prompt editor, vim editing, and bracketed paste
+Hand-rolled multi-line =Editor= (=src/editor.rs=, no UI deps) with vim normal/insert motions, operators, counts, and undo/redo; leader key (=Space= / =Ctrl-a=) with 350ms delayed which-key popup; bracketed paste with collapsible =[Pasted text #N]= placeholders; multi-line prompt history navigation.
+
+** DONE Prompt queuing and mid-turn steering
+Per-session FIFO queue (=Enter= queues while busy/starting, =Up= pops last queued to edit, =Ctrl-x=/=leader + x= clears), immediate send via native ACP =_session/steering= or cancel-and-prepend (=Ctrl-Enter=/=Ctrl-s=), and queued-messages tray UI.
+
+** DONE TUI shell, session switcher, and chrome
+Ratatui TUI (=src/app.rs=, =src/ui/mod.rs=, =src/session.rs=): full-width transcript, compact 1-row header and quiet status bar, floating session switcher (=s=/=Tab=), session rename (=r=), background attention badges + terminal bell, ASCII welcome logo, working spinner/elapsed timer, confirm modals, persistent timed notices, =?= help overlay, and =Ctrl-d= quit.
+
+** DONE Transcript rendering, trace folding, search, and mouse
+Markdown rendering (=src/ui/markdown.rs=) with deduplicated link references and clickable OSC 8 hyperlinks; collapsible thought/tool trace blocks (=Ctrl-o=/=leader + t= or click) with diff/output details; live case-insensitive search (=/=), scrolling (=PgUp=/=PgDn=, =Ctrl-u=/=d=, =g=/=G=), and mouse wheel/drag selection copy (OSC 52 + =pbcopy=, =m= toggle).
+
+** DONE Permissions and interactive questions
+Rich permission modal (kind badge, locations, command/diff previews, =a=/=r=/=1-9=/=Esc=); ACP form-elicitation (=elicitation/create=) interactive question modal with line wrapping, inline "Other" custom answers, validation, and =mijote ask= stdin fallback.
+
+** DONE Context usage, uncached tokens, and Claude cache TTL
+Live context gauge and =leader + u= usage modal (window usage, cost, cache-hit %, cross-provider uncached input badge, =mijote ask= summary), plus Claude SDK prompt cache TTL countdown and expiration indicator.
