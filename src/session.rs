@@ -118,11 +118,21 @@ pub struct SessionUsage {
     pub context_size: Option<u64>,
     /// Cumulative session cost (from ACP `usage_update.cost`).
     pub cost: Option<CostInfo>,
-    /// Token breakdown from the latest `session/prompt` response (`usage`).
+    /// Token breakdown from the latest `session/prompt` response (`usage`) or
+    /// live in-flight Claude `_claude/sdkMessage` assistant updates.
     pub tokens: Option<TokenUsage>,
     /// Prompt-cache TTL / expiration state (live, process-local).
     #[serde(skip)]
     pub cache: CacheState,
+    /// Per-request usage snapshots accumulated during the active turn
+    /// (deduplicated by provider `message_id` so multi-block assistant frames
+    /// never double-count).
+    #[serde(skip)]
+    live_calls: Vec<(Option<String>, TokenUsage)>,
+    /// True after a new prompt starts until the first live usage frame arrives
+    /// so the previous turn's token indicator stays visible without flickering.
+    #[serde(skip)]
+    live_turn_pending: bool,
 }
 
 impl SessionUsage {
@@ -136,7 +146,41 @@ impl SessionUsage {
         }
     }
 
+    pub fn begin_turn(&mut self) {
+        self.live_turn_pending = true;
+    }
+
+    pub fn apply_live_tokens(&mut self, message_id: Option<String>, usage: TokenUsage) {
+        if self.live_turn_pending {
+            self.live_calls.clear();
+            self.live_turn_pending = false;
+        }
+        match &message_id {
+            Some(id) => {
+                if let Some((_, slot)) = self
+                    .live_calls
+                    .iter_mut()
+                    .find(|(k, _)| k.as_deref() == Some(id.as_str()))
+                {
+                    *slot = usage;
+                } else {
+                    self.live_calls.push((message_id, usage));
+                }
+            }
+            None => {
+                if let Some((_, slot)) = self.live_calls.iter_mut().find(|(k, _)| k.is_none()) {
+                    *slot = usage;
+                } else {
+                    self.live_calls.push((None, usage));
+                }
+            }
+        }
+        self.tokens = Some(sum_token_usage(self.live_calls.iter().map(|(_, u)| u)));
+    }
+
     pub fn apply_tokens(&mut self, tokens: TokenUsage) {
+        self.live_calls.clear();
+        self.live_turn_pending = false;
         self.tokens = Some(tokens);
     }
 
@@ -162,6 +206,37 @@ impl SessionUsage {
             || self.cost.is_some()
             || self.tokens.is_some()
             || self.cache.ttl.is_some()
+    }
+}
+
+fn sum_token_usage<'a>(iter: impl Iterator<Item = &'a TokenUsage>) -> TokenUsage {
+    let mut total_tokens = 0u64;
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut thought_tokens: Option<u64> = None;
+    let mut cached_read_tokens: Option<u64> = None;
+    let mut cached_write_tokens: Option<u64> = None;
+    for u in iter {
+        total_tokens = total_tokens.saturating_add(u.total_tokens);
+        input_tokens = input_tokens.saturating_add(u.input_tokens);
+        output_tokens = output_tokens.saturating_add(u.output_tokens);
+        if let Some(v) = u.thought_tokens {
+            thought_tokens = Some(thought_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = u.cached_read_tokens {
+            cached_read_tokens = Some(cached_read_tokens.unwrap_or(0).saturating_add(v));
+        }
+        if let Some(v) = u.cached_write_tokens {
+            cached_write_tokens = Some(cached_write_tokens.unwrap_or(0).saturating_add(v));
+        }
+    }
+    TokenUsage {
+        total_tokens,
+        input_tokens,
+        output_tokens,
+        thought_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
     }
 }
 
@@ -566,6 +641,7 @@ impl Session {
         self.status = Status::Running;
         self.attention = false;
         self.turn_started = Some(Instant::now());
+        self.usage.begin_turn();
         let _ = self.cmd_tx.send(WorkerCmd::Prompt(text));
     }
 
@@ -909,6 +985,9 @@ impl Session {
             }
             Event::TurnUsage(t) => {
                 self.usage.apply_tokens(t);
+            }
+            Event::LiveUsage { message_id, usage } => {
+                self.usage.apply_live_tokens(message_id, usage);
             }
             Event::CacheActivity { ttl } => {
                 self.usage.record_cache(ttl);
@@ -1613,6 +1692,104 @@ mod tests {
         };
         s.apply(UiMsg::Event(Event::TurnUsage(tok.clone())));
         assert_eq!(s.usage.tokens, Some(tok));
+    }
+
+    #[test]
+    fn live_usage_deduplicates_message_ids_resets_across_turns_and_yields_to_turn_usage() {
+        let (mut s, _) = session();
+        s.send_prompt("first".into());
+
+        // Multi-block assistant message repeats the same API message id: update in place.
+        s.apply(UiMsg::Event(Event::LiveUsage {
+            message_id: Some("msg_1".into()),
+            usage: TokenUsage {
+                total_tokens: 40_110,
+                input_tokens: 10,
+                output_tokens: 100,
+                thought_tokens: None,
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(40_000),
+            },
+        }));
+        s.apply(UiMsg::Event(Event::LiveUsage {
+            message_id: Some("msg_1".into()),
+            usage: TokenUsage {
+                total_tokens: 40_310,
+                input_tokens: 10,
+                output_tokens: 300,
+                thought_tokens: None,
+                cached_read_tokens: Some(0),
+                cached_write_tokens: Some(40_000),
+            },
+        }));
+        assert_eq!(
+            s.usage
+                .tokens
+                .as_ref()
+                .and_then(TokenUsage::uncached_input_tokens),
+            Some(40_010)
+        );
+
+        // Second API call within the same turn accumulates cleanly.
+        s.apply(UiMsg::Event(Event::LiveUsage {
+            message_id: Some("msg_2".into()),
+            usage: TokenUsage {
+                total_tokens: 41_905,
+                input_tokens: 5,
+                output_tokens: 200,
+                thought_tokens: None,
+                cached_read_tokens: Some(40_500),
+                cached_write_tokens: Some(1_200),
+            },
+        }));
+        assert_eq!(
+            s.usage
+                .tokens
+                .as_ref()
+                .and_then(TokenUsage::uncached_input_tokens),
+            Some(41_215)
+        );
+
+        // Starting a new turn preserves the previous badge until the next live call arrives.
+        s.status = Status::Idle;
+        s.send_prompt("second".into());
+        assert_eq!(
+            s.usage
+                .tokens
+                .as_ref()
+                .and_then(TokenUsage::uncached_input_tokens),
+            Some(41_215)
+        );
+        s.apply(UiMsg::Event(Event::LiveUsage {
+            message_id: Some("msg_3".into()),
+            usage: TokenUsage {
+                total_tokens: 42_508,
+                input_tokens: 8,
+                output_tokens: 100,
+                thought_tokens: None,
+                cached_read_tokens: Some(42_000),
+                cached_write_tokens: Some(400),
+            },
+        }));
+        assert_eq!(
+            s.usage
+                .tokens
+                .as_ref()
+                .and_then(TokenUsage::uncached_input_tokens),
+            Some(408)
+        );
+
+        // Authoritative TurnUsage at turn completion replaces live snapshots.
+        let final_tok = TokenUsage {
+            total_tokens: 42_600,
+            input_tokens: 10,
+            output_tokens: 190,
+            thought_tokens: None,
+            cached_read_tokens: Some(42_000),
+            cached_write_tokens: Some(400),
+        };
+        s.apply(UiMsg::Event(Event::TurnUsage(final_tok.clone())));
+        assert_eq!(s.usage.tokens, Some(final_tok));
     }
 
     #[test]

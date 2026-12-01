@@ -19,7 +19,7 @@ use ratatui::Frame;
 
 mod markdown;
 
-use crate::agent::acp::{CostInfo, ElicitationRequest, FieldKind, ToolContent};
+use crate::agent::acp::{CostInfo, ElicitationRequest, FieldKind, TokenUsage, ToolContent};
 use crate::agent::install::AgentStatus;
 use crate::app::{App, Confirm, FieldDraft, MentionPopup, Mode, QuestionDraft, SlashPopup};
 use crate::session::{CacheStatus, Entry, Session, SessionUsage, Status};
@@ -607,12 +607,24 @@ fn cache_border_badge(status: CacheStatus) -> (String, Style) {
     }
 }
 
+fn uncached_border_badge(tok: &TokenUsage) -> Option<(String, Style)> {
+    let uncached = tok.uncached_input_tokens()?;
+    let total_input = tok.total_input_tokens();
+    let style = if uncached >= 10_000 && uncached.saturating_mul(2) >= total_input {
+        Style::new().fg(WARN)
+    } else {
+        DIM
+    };
+    Some((format!("uncached {}", format_tokens(uncached)), style))
+}
+
 /// Right-aligned context/usage gauge for the prompt box border, degrading
 /// gracefully as terminal width shrinks.
 fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'static>> {
     if max_width < 8 {
         return None;
     }
+    let uncached_badge = usage.tokens.as_ref().and_then(uncached_border_badge);
     let cache_badge = usage.cache.status().map(cache_border_badge);
     if let (Some(used), Some(size)) = (usage.context_used, usage.context_size.filter(|&s| s > 0)) {
         let pct = (used as f64 / size as f64) * 100.0;
@@ -632,6 +644,7 @@ fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'st
         let build = |with_bar: bool,
                      with_tok: bool,
                      with_cost: bool,
+                     with_uncached: bool,
                      with_cache: bool|
          -> Vec<Span<'static>> {
             let mut spans = vec![Span::styled(" ctx ", DIM)];
@@ -648,6 +661,12 @@ fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'st
                     spans.push(Span::styled(c.clone(), DIM));
                 }
             }
+            if with_uncached {
+                if let Some((text, style)) = &uncached_badge {
+                    spans.push(Span::styled(" · ", DIM));
+                    spans.push(Span::styled(text.clone(), *style));
+                }
+            }
             if with_cache {
                 if let Some((text, style)) = &cache_badge {
                     spans.push(Span::styled(" · ", DIM));
@@ -659,18 +678,25 @@ fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'st
         };
 
         let has_cost = cost_str.is_some();
+        let has_uncached = uncached_badge.is_some();
         let has_cache = cache_badge.is_some();
         let candidates = [
-            (true, true, has_cost, has_cache),
-            (true, true, false, has_cache),
-            (true, true, has_cost, false),
-            (true, true, false, false),
-            (true, false, false, has_cache),
-            (true, false, false, false),
-            (false, false, false, false),
+            (true, true, has_cost, has_uncached, has_cache),
+            (true, true, false, has_uncached, has_cache),
+            (true, true, has_cost, has_uncached, false),
+            (true, true, false, has_uncached, false),
+            (true, true, has_cost, false, has_cache),
+            (true, true, false, false, has_cache),
+            (true, true, has_cost, false, false),
+            (true, true, false, false, false),
+            (true, false, false, has_uncached, has_cache),
+            (true, false, false, false, has_cache),
+            (true, false, false, has_uncached, false),
+            (true, false, false, false, false),
+            (false, false, false, false, false),
         ];
-        for (bar, tok, cost, cache) in candidates {
-            let spans = build(bar, tok, cost, cache);
+        for (bar, tok, cost, uncached, cache) in candidates {
+            let spans = build(bar, tok, cost, uncached, cache);
             if spans_width(&spans) <= max_width {
                 return Some(Line::from(spans));
             }
@@ -683,51 +709,65 @@ fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'st
         .as_ref()
         .map(|t| format!("tok {}", format_tokens(t.total_tokens)));
     let cost_part = usage.cost.as_ref().map(format_cost);
-    let build_fallback =
-        |with_tok: bool, with_cost: bool, with_cache: bool| -> Vec<Span<'static>> {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            let mut push_part = |text: String, style: Style| {
-                if spans.is_empty() {
-                    spans.push(Span::raw(" "));
-                } else {
-                    spans.push(Span::styled(" · ", DIM));
-                }
-                spans.push(Span::styled(text, style));
-            };
-            if with_tok {
-                if let Some(t) = &tok_part {
-                    push_part(t.clone(), DIM);
-                }
-            }
-            if with_cost {
-                if let Some(c) = &cost_part {
-                    push_part(c.clone(), DIM);
-                }
-            }
-            if with_cache {
-                if let Some((text, style)) = &cache_badge {
-                    push_part(text.clone(), *style);
-                }
-            }
-            if !spans.is_empty() {
+    let build_fallback = |with_tok: bool,
+                          with_cost: bool,
+                          with_uncached: bool,
+                          with_cache: bool|
+     -> Vec<Span<'static>> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut push_part = |text: String, style: Style| {
+            if spans.is_empty() {
                 spans.push(Span::raw(" "));
+            } else {
+                spans.push(Span::styled(" · ", DIM));
             }
-            spans
+            spans.push(Span::styled(text, style));
         };
+        if with_tok {
+            if let Some(t) = &tok_part {
+                push_part(t.clone(), DIM);
+            }
+        }
+        if with_cost {
+            if let Some(c) = &cost_part {
+                push_part(c.clone(), DIM);
+            }
+        }
+        if with_uncached {
+            if let Some((text, style)) = &uncached_badge {
+                push_part(text.clone(), *style);
+            }
+        }
+        if with_cache {
+            if let Some((text, style)) = &cache_badge {
+                push_part(text.clone(), *style);
+            }
+        }
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans
+    };
+    let has_tok = tok_part.is_some();
+    let has_cost = cost_part.is_some();
+    let has_uncached = uncached_badge.is_some();
+    let has_cache = cache_badge.is_some();
     let candidates = [
-        (
-            tok_part.is_some(),
-            cost_part.is_some(),
-            cache_badge.is_some(),
-        ),
-        (tok_part.is_some(), false, cache_badge.is_some()),
-        (tok_part.is_some(), cost_part.is_some(), false),
-        (tok_part.is_some(), false, false),
-        (false, false, cache_badge.is_some()),
-        (false, cost_part.is_some(), false),
+        (has_tok, has_cost, has_uncached, has_cache),
+        (has_tok, false, has_uncached, has_cache),
+        (has_tok, has_cost, has_uncached, false),
+        (has_tok, false, has_uncached, false),
+        (has_tok, has_cost, false, has_cache),
+        (has_tok, false, false, has_cache),
+        (has_tok, has_cost, false, false),
+        (has_tok, false, false, false),
+        (false, false, has_uncached, has_cache),
+        (false, false, false, has_cache),
+        (false, false, has_uncached, false),
+        (false, has_cost, false, false),
     ];
-    for (tok, cost, cache) in candidates {
-        let spans = build_fallback(tok, cost, cache);
+    for (tok, cost, uncached, cache) in candidates {
+        let spans = build_fallback(tok, cost, uncached, cache);
         if !spans.is_empty() && spans_width(&spans) <= max_width {
             return Some(Line::from(spans));
         }
@@ -2880,8 +2920,17 @@ fn render_usage(f: &mut Frame, app: &App) {
                 format_tokens_exact(tok.output_tokens),
                 Style::new(),
             ));
+            if let Some(uncached) = tok.uncached_input_tokens() {
+                let total_input = tok.total_input_tokens();
+                let style = if uncached >= 10_000 && uncached.saturating_mul(2) >= total_input {
+                    Style::new().fg(WARN)
+                } else {
+                    Style::new()
+                };
+                lines.push(kv("uncached", format_tokens_exact(uncached), style));
+            }
             if let Some(cr) = tok.cached_read_tokens.filter(|&v| v > 0) {
-                let denom = tok.input_tokens.saturating_add(cr);
+                let denom = tok.total_input_tokens();
                 let val = if denom > 0 {
                     let hit = (cr as f64 / denom as f64) * 100.0;
                     format!("{} ({hit:.0}% cache hit)", format_tokens_exact(cr))
@@ -5415,7 +5464,7 @@ mod tests {
         term.draw(|f| render(f, &app)).unwrap();
         let main_screen = dump(&term);
         assert!(
-            main_screen.contains("ctx ███░░░░░ 42% · 84k/200k · $0.14"),
+            main_screen.contains("ctx ███░░░░░ 42% · 84k/200k · $0.14 · uncached 14k"),
             "{main_screen}"
         );
 
@@ -5449,8 +5498,10 @@ mod tests {
         assert!(modal_screen.contains("$0.14 USD"), "{modal_screen}");
         assert!(modal_screen.contains("token usage"), "{modal_screen}");
         assert!(modal_screen.contains("96,000"), "{modal_screen}");
+        assert!(modal_screen.contains("uncached"), "{modal_screen}");
+        assert!(modal_screen.contains("14,000"), "{modal_screen}");
         assert!(
-            modal_screen.contains("78,000 (87% cache hit)"),
+            modal_screen.contains("78,000 (85% cache hit)"),
             "{modal_screen}"
         );
         assert!(modal_screen.contains("1,800"), "{modal_screen}");
@@ -5494,6 +5545,70 @@ mod tests {
         let line = prompt_usage_title(&usage, 40).expect("should show token fallback");
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, " tok 12k ");
+    }
+
+    #[test]
+    fn prompt_usage_title_shows_uncached_indicator_warns_on_cold_miss_and_degrades() {
+        use crate::agent::acp::{CacheTtl, UsageUpdate};
+        use std::time::Instant;
+
+        // Cold Claude miss: 40k cache write + 12 input -> `uncached 40k` in WARN.
+        let mut usage = SessionUsage::default();
+        usage.apply_update(UsageUpdate {
+            used: 40_512,
+            size: 200_000,
+            cost: Some(CostInfo {
+                amount: 0.25,
+                currency: "USD".into(),
+            }),
+        });
+        usage.apply_tokens(TokenUsage {
+            total_tokens: 40_512,
+            input_tokens: 12,
+            output_tokens: 500,
+            thought_tokens: None,
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(40_000),
+        });
+        usage.cache.record(Some(CacheTtl::OneHour), Instant::now());
+
+        let wide = prompt_usage_title(&usage, 90).expect("wide border title");
+        let wide_text: String = wide.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(wide_text.contains("uncached 40k"), "{wide_text}");
+        assert!(wide_text.contains("cache "), "{wide_text}");
+        let uncached_span = wide
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "uncached 40k")
+            .expect("uncached span");
+        assert_eq!(uncached_span.style.fg, Some(WARN));
+
+        // Medium width drops cost first while keeping uncached + cache.
+        let med = prompt_usage_title(&usage, 58).expect("medium border title");
+        let med_text: String = med.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!med_text.contains("$0.25"), "{med_text}");
+        assert!(med_text.contains("uncached 40k"), "{med_text}");
+        assert!(med_text.contains("cache "), "{med_text}");
+
+        // Inclusive-input (OpenAI/Codex) fallback with unknown window shows `uncached 10k` in DIM.
+        let mut codex = SessionUsage::default();
+        codex.apply_tokens(TokenUsage {
+            total_tokens: 51_000,
+            input_tokens: 50_000,
+            output_tokens: 1_000,
+            thought_tokens: None,
+            cached_read_tokens: Some(40_000),
+            cached_write_tokens: None,
+        });
+        let fb = prompt_usage_title(&codex, 40).expect("fallback title");
+        let fb_text: String = fb.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(fb_text, " tok 51k · uncached 10k ");
+        let fb_span = fb
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "uncached 10k")
+            .expect("fallback uncached span");
+        assert_eq!(fb_span.style, DIM);
     }
 
     #[test]

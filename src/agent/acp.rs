@@ -180,6 +180,64 @@ impl TokenUsage {
             cached_write_tokens: v.get("cachedWriteTokens").and_then(json_u64),
         })
     }
+
+    /// Whether `input_tokens` already includes `cached_read_tokens`
+    /// (OpenAI/Gemini convention) rather than excluding cache counters
+    /// (Anthropic / `claude-agent-acp` convention).
+    pub fn input_includes_cached(&self) -> bool {
+        let Some(cr) = self.cached_read_tokens.filter(|&v| v > 0) else {
+            return false;
+        };
+        if self.cached_write_tokens.is_some_and(|v| v > 0) {
+            return false;
+        }
+        if self.input_tokens < cr {
+            return false;
+        }
+        let base = self.input_tokens.saturating_add(self.output_tokens);
+        let th = self.thought_tokens.unwrap_or(0);
+        let incl_dist = self
+            .total_tokens
+            .abs_diff(base)
+            .min(self.total_tokens.abs_diff(base.saturating_add(th)));
+        let excl_base = base.saturating_add(cr);
+        let excl_dist = self
+            .total_tokens
+            .abs_diff(excl_base)
+            .min(self.total_tokens.abs_diff(excl_base.saturating_add(th)));
+        incl_dist < excl_dist
+    }
+
+    /// Non-cache-hit input tokens processed during the turn, or `None` when
+    /// the agent did not report any cache fields.
+    ///
+    /// - Anthropic / `claude-agent-acp`: `input_tokens + cached_write_tokens`
+    ///   (`input_tokens` excludes cache reads and cache writes).
+    /// - OpenAI / Gemini: `input_tokens - cached_read_tokens`
+    ///   (`input_tokens` includes cache reads).
+    pub fn uncached_input_tokens(&self) -> Option<u64> {
+        if self.cached_read_tokens.is_none() && self.cached_write_tokens.is_none() {
+            return None;
+        }
+        if self.input_includes_cached() {
+            let cr = self.cached_read_tokens.unwrap_or(0);
+            Some(self.input_tokens.saturating_sub(cr))
+        } else {
+            let cw = self.cached_write_tokens.unwrap_or(0);
+            Some(self.input_tokens.saturating_add(cw))
+        }
+    }
+
+    /// Total input tokens across cached and uncached portions.
+    pub fn total_input_tokens(&self) -> u64 {
+        if self.input_includes_cached() {
+            self.input_tokens
+        } else {
+            self.input_tokens
+                .saturating_add(self.cached_read_tokens.unwrap_or(0))
+                .saturating_add(self.cached_write_tokens.unwrap_or(0))
+        }
+    }
 }
 
 /// Prompt-cache TTL tier reported by Claude's raw SDK usage payload.
@@ -243,6 +301,13 @@ pub enum Event {
     UsageUpdated(UsageUpdate),
     /// Token breakdown reported on `session/prompt` completion (`usage`).
     TurnUsage(TokenUsage),
+    /// Per-request token breakdown observed mid-turn (via Claude's
+    /// `_claude/sdkMessage` `assistant` notifications). `message_id` allows
+    /// callers to deduplicate repeated frames for the same API request.
+    LiveUsage {
+        message_id: Option<String>,
+        usage: TokenUsage,
+    },
     /// Main-conversation prompt cache read/write observed (via Claude's
     /// `_claude/sdkMessage` extension). `ttl` is `Some` when the response
     /// explicitly created a 5m or 1h cache entry, or `None` on a pure hit.
@@ -938,9 +1003,7 @@ impl AcpClient {
                 }
             }
             (Some("_claude/sdkMessage"), None) => {
-                if let Some(ev) = parse_claude_sdk_cache(&msg["params"]) {
-                    on_event(ev);
-                }
+                dispatch_claude_sdk_message(&msg["params"], on_event);
             }
             (Some(_), Some(rid)) => {
                 let reply = json!({
@@ -1051,9 +1114,7 @@ impl AcpClient {
                     }
                 }
                 (Some("_claude/sdkMessage"), None) => {
-                    if let Some(ev) = parse_claude_sdk_cache(&msg["params"]) {
-                        on_event(ev);
-                    }
+                    dispatch_claude_sdk_message(&msg["params"], on_event);
                 }
                 // Agent->client request.
                 (Some(m), Some(rid)) => {
@@ -1594,6 +1655,61 @@ fn parse_claude_sdk_cache(params: &Value) -> Option<Event> {
         return Some(Event::CacheActivity { ttl: None });
     }
     None
+}
+
+/// Extract main-conversation per-request token usage from a `claude-agent-acp`
+/// `_claude/sdkMessage` `assistant` notification so the UI can display uncached
+/// tokens live mid-turn. Subagent messages (`parent_tool_use_id` set) are
+/// ignored.
+fn parse_claude_sdk_usage(params: &Value) -> Option<Event> {
+    let msg = params.get("message")?;
+    if msg
+        .get("parent_tool_use_id")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        return None;
+    }
+    if msg.get("type").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let usage = msg.pointer("/message/usage")?;
+    let input = usage.get("input_tokens").and_then(json_u64);
+    let output = usage.get("output_tokens").and_then(json_u64);
+    let cached_read = usage.get("cache_read_input_tokens").and_then(json_u64);
+    let cached_write = usage.get("cache_creation_input_tokens").and_then(json_u64);
+    if cached_read.is_none() && cached_write.is_none() {
+        return None;
+    }
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let total_tokens = input_tokens
+        .saturating_add(output_tokens)
+        .saturating_add(cached_read.unwrap_or(0))
+        .saturating_add(cached_write.unwrap_or(0));
+    let message_id = msg
+        .pointer("/message/id")
+        .and_then(non_empty_str)
+        .map(str::to_string);
+    Some(Event::LiveUsage {
+        message_id,
+        usage: TokenUsage {
+            total_tokens,
+            input_tokens,
+            output_tokens,
+            thought_tokens: None,
+            cached_read_tokens: cached_read,
+            cached_write_tokens: cached_write,
+        },
+    })
+}
+
+fn dispatch_claude_sdk_message(params: &Value, on_event: &mut dyn FnMut(Event)) {
+    if let Some(ev) = parse_claude_sdk_cache(params) {
+        on_event(ev);
+    }
+    if let Some(ev) = parse_claude_sdk_usage(params) {
+        on_event(ev);
+    }
 }
 
 fn string_array(v: &Value) -> Option<Vec<&str>> {
@@ -3087,9 +3203,170 @@ for line in sys.stdin:
         assert_eq!(stop, StopReason::EndTurn);
         assert_eq!(
             events,
-            vec![Event::CacheActivity {
-                ttl: Some(CacheTtl::OneHour)
-            }]
+            vec![
+                Event::CacheActivity {
+                    ttl: Some(CacheTtl::OneHour)
+                },
+                Event::LiveUsage {
+                    message_id: None,
+                    usage: TokenUsage {
+                        total_tokens: 9_000,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        thought_tokens: None,
+                        cached_read_tokens: None,
+                        cached_write_tokens: Some(9_000),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn token_usage_computes_uncached_for_exclusive_and_inclusive_agents() {
+        // Anthropic / claude-agent-acp: input excludes cache read & cache write.
+        let claude_warm = TokenUsage {
+            total_tokens: 96_000,
+            input_tokens: 12_000,
+            output_tokens: 4_000,
+            thought_tokens: Some(1_800),
+            cached_read_tokens: Some(78_000),
+            cached_write_tokens: Some(2_000),
+        };
+        assert!(!claude_warm.input_includes_cached());
+        assert_eq!(claude_warm.uncached_input_tokens(), Some(14_000));
+        assert_eq!(claude_warm.total_input_tokens(), 92_000);
+
+        // Claude cold start: 0 cache read, 40k cache write + tiny input tail.
+        let claude_cold = TokenUsage {
+            total_tokens: 40_512,
+            input_tokens: 12,
+            output_tokens: 500,
+            thought_tokens: None,
+            cached_read_tokens: Some(0),
+            cached_write_tokens: Some(40_000),
+        };
+        assert!(!claude_cold.input_includes_cached());
+        assert_eq!(claude_cold.uncached_input_tokens(), Some(40_012));
+        assert_eq!(claude_cold.total_input_tokens(), 40_012);
+
+        // Claude pure cache hit (input >= 0, cache write = 0, total adds cache read).
+        let claude_large_uncached = TokenUsage {
+            total_tokens: 26_000,
+            input_tokens: 20_000,
+            output_tokens: 1_000,
+            thought_tokens: None,
+            cached_read_tokens: Some(5_000),
+            cached_write_tokens: Some(0),
+        };
+        assert!(!claude_large_uncached.input_includes_cached());
+        assert_eq!(claude_large_uncached.uncached_input_tokens(), Some(20_000));
+        assert_eq!(claude_large_uncached.total_input_tokens(), 25_000);
+
+        // OpenAI / codex-acp: input includes cached read tokens.
+        let codex = TokenUsage {
+            total_tokens: 51_000,
+            input_tokens: 50_000,
+            output_tokens: 1_000,
+            thought_tokens: None,
+            cached_read_tokens: Some(40_000),
+            cached_write_tokens: None,
+        };
+        assert!(codex.input_includes_cached());
+        assert_eq!(codex.uncached_input_tokens(), Some(10_000));
+        assert_eq!(codex.total_input_tokens(), 50_000);
+
+        // Gemini-style inclusive input with separate thought tokens.
+        let gemini = TokenUsage {
+            total_tokens: 61_000,
+            input_tokens: 50_000,
+            output_tokens: 1_000,
+            thought_tokens: Some(10_000),
+            cached_read_tokens: Some(5_000),
+            cached_write_tokens: None,
+        };
+        assert!(gemini.input_includes_cached());
+        assert_eq!(gemini.uncached_input_tokens(), Some(45_000));
+        assert_eq!(gemini.total_input_tokens(), 50_000);
+
+        // Agent reporting no cache fields returns None for uncached.
+        let no_cache = TokenUsage {
+            total_tokens: 12_400,
+            input_tokens: 10_000,
+            output_tokens: 2_400,
+            thought_tokens: None,
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+        };
+        assert_eq!(no_cache.uncached_input_tokens(), None);
+        assert_eq!(no_cache.total_input_tokens(), 10_000);
+    }
+
+    #[test]
+    fn parse_claude_sdk_usage_extracts_main_assistant_and_ignores_subagents() {
+        let ev = parse_claude_sdk_usage(&json!({
+            "sessionId": "s1",
+            "message": {
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": "msg_01abc",
+                    "usage": {
+                        "input_tokens": 12,
+                        "output_tokens": 240,
+                        "cache_read_input_tokens": 45000,
+                        "cache_creation_input_tokens": 1200
+                    }
+                }
+            }
+        }));
+        assert_eq!(
+            ev,
+            Some(Event::LiveUsage {
+                message_id: Some("msg_01abc".into()),
+                usage: TokenUsage {
+                    total_tokens: 46_452,
+                    input_tokens: 12,
+                    output_tokens: 240,
+                    thought_tokens: None,
+                    cached_read_tokens: Some(45_000),
+                    cached_write_tokens: Some(1_200),
+                },
+            })
+        );
+
+        // Subagent ignored.
+        assert_eq!(
+            parse_claude_sdk_usage(&json!({
+                "sessionId": "s1",
+                "message": {
+                    "type": "assistant",
+                    "parent_tool_use_id": "toolu_123",
+                    "message": {
+                        "id": "msg_sub",
+                        "usage": {
+                            "input_tokens": 10,
+                            "cache_creation_input_tokens": 5000
+                        }
+                    }
+                }
+            })),
+            None
+        );
+
+        // Result messages are ignored (covered by PromptResponse.usage).
+        assert_eq!(
+            parse_claude_sdk_usage(&json!({
+                "sessionId": "s1",
+                "message": {
+                    "type": "result",
+                    "usage": {
+                        "input_tokens": 10,
+                        "cache_creation_input_tokens": 5000
+                    }
+                }
+            })),
+            None
         );
     }
 
