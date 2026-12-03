@@ -1,9 +1,10 @@
 //! On-disk session records: one JSON file per session under the data dir, so
-//! transcripts survive a restart. Never imports from `ui` or `app`.
+//! transcripts and ACP session ids survive a restart. Never imports from `ui`
+//! or `app`.
 //!
-//! A record holds what the UI shows (transcript, agent, worktree), not the
-//! agent's own context: ACP `session/load` is not wired up yet, so a restored
-//! session starts a fresh agent behind the old transcript.
+//! When an agent advertises `session/resume` or `session/load`, restoring a
+//! record reconnects to the saved ACP `session_id`; otherwise a fresh agent is
+//! started behind the saved transcript.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +35,10 @@ pub struct Record {
     /// Optional user-assigned session label, restored across `--resume`.
     #[serde(default)]
     pub label: Option<String>,
+    /// ACP session id returned by `session/new`, used to resume live agent
+    /// context via `session/resume` or `session/load` when supported.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Maximum number of submitted prompts kept in persistent history.
@@ -281,6 +286,7 @@ mod tests {
             effort: None,
             mode: None,
             label: None,
+            session_id: None,
         }
     }
 
@@ -489,6 +495,7 @@ mod tests {
             effort: None,
             mode: None,
             label: Some("feat".into()),
+            session_id: Some("acp-123".into()),
         };
         store.save("100-claude", &rec).unwrap();
         store.clear_worktree("100-claude");
@@ -499,6 +506,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].1.worktree.is_none());
         assert_eq!(loaded[0].1.label.as_deref(), Some("feat"));
+        assert_eq!(loaded[0].1.session_id.as_deref(), Some("acp-123"));
         assert_eq!(loaded[0].1.entries.len(), 1);
     }
 }

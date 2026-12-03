@@ -761,7 +761,7 @@ impl App {
         } else if !background && settled {
             self.question_draft = None;
         }
-        if settled || auto_dispatched {
+        if settled || auto_dispatched || is_ready {
             self.persist(msg.session);
         }
         if auto_dispatched {
@@ -782,20 +782,20 @@ impl App {
         }
     }
 
-    /// Reopen sessions saved for this directory. Each gets a fresh agent
-    /// behind its old transcript; the agent does not remember it.
+    /// Reopen sessions saved for this directory lazily (`Status::Dormant`).
+    /// Workers only spawn when the user prompts or wakes a session, resuming
+    /// live ACP context via `session/resume` or `session/load` when available.
     pub fn restore(&mut self) {
         for (key, rec) in self.store.load(&self.cwd) {
             let Some(spec) = agent::find(&rec.agent) else {
                 continue;
             };
-            let mut note =
-                "restored from a previous run; the agent does not remember it".to_string();
-            let worktree = match rec.worktree {
+            let mut missing_wt_note = None;
+            let worktree = match rec.worktree.clone() {
                 Some(w) if w.path.is_dir() => Some(w),
                 Some(w) => {
-                    note.push_str(&format!(
-                        "; worktree {} is gone, running in the current directory",
+                    missing_wt_note = Some(format!(
+                        "worktree {} is gone, running in the current directory",
                         w.path.display()
                     ));
                     None
@@ -804,20 +804,18 @@ impl App {
             };
             let id = self.next_id;
             self.next_id += 1;
-            let mut s = Session::spawn(
+            let mut s = Session::restored(
                 id,
+                key,
                 spec,
                 self.cwd.clone(),
                 worktree,
-                rec.model,
-                rec.effort,
-                rec.mode,
+                rec,
                 self.ui_tx.clone(),
             );
-            s.key = key;
-            s.label = rec.label;
-            s.entries = rec.entries;
-            s.entries.push(Entry::Notice(note));
+            if let Some(note) = missing_wt_note {
+                s.entries.push(Entry::Notice(note));
+            }
             self.sessions.push(s);
         }
         // Records load oldest first; land on the newest, like `open_session`.
@@ -2838,7 +2836,13 @@ impl App {
             .find(|m| m.id.eq_ignore_ascii_case(want) || m.name.eq_ignore_ascii_case(want))
             .map(|m| m.id.clone());
         let msg = if s.models.available.is_empty() {
-            format!("{} does not offer model selection", s.spec.name)
+            if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
+                "agent is still starting".into()
+            } else {
+                format!("{} does not offer model selection", s.spec.name)
+            }
         } else if !s.can_prompt() {
             "change the model between turns".into()
         } else if let Some(id) = found {
@@ -2853,9 +2857,11 @@ impl App {
     }
 
     fn open_models(&mut self) {
-        let Some(s) = self.current() else { return };
+        let Some(s) = self.current_mut() else { return };
         if s.models.available.is_empty() {
-            let msg = if s.status == Status::Starting {
+            let msg = if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer model selection", s.spec.name)
@@ -2925,7 +2931,9 @@ impl App {
             .find(|e| e.id.eq_ignore_ascii_case(want) || e.name.eq_ignore_ascii_case(want))
             .map(|e| e.id.clone());
         let msg = if s.effort.available.is_empty() {
-            if s.status == Status::Starting {
+            if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer effort selection", s.spec.name)
@@ -2944,9 +2952,11 @@ impl App {
     }
 
     fn open_effort(&mut self) {
-        let Some(s) = self.current() else { return };
+        let Some(s) = self.current_mut() else { return };
         if s.effort.available.is_empty() {
-            let msg = if s.status == Status::Starting {
+            let msg = if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer effort selection", s.spec.name)
@@ -3016,7 +3026,9 @@ impl App {
             .find(|m| m.id.eq_ignore_ascii_case(want) || m.name.eq_ignore_ascii_case(want))
             .map(|m| m.id.clone());
         let msg = if s.modes.available.is_empty() {
-            if s.status == Status::Starting {
+            if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer session modes", s.spec.name)
@@ -3035,9 +3047,11 @@ impl App {
     }
 
     fn open_session_mode(&mut self) {
-        let Some(s) = self.current() else { return };
+        let Some(s) = self.current_mut() else { return };
         if s.modes.available.is_empty() {
-            let msg = if s.status == Status::Starting {
+            let msg = if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer session modes", s.spec.name)
@@ -3057,7 +3071,9 @@ impl App {
     fn cycle_session_mode(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.modes.available.is_empty() {
-            let msg = if s.status == Status::Starting {
+            let msg = if s.status == Status::Dormant && s.wake() {
+                "starting agent…".into()
+            } else if s.status == Status::Starting {
                 "agent is still starting".into()
             } else {
                 format!("{} does not offer session modes", s.spec.name)
@@ -4443,6 +4459,7 @@ mod tests {
                     effort: None,
                     mode: None,
                     label: None,
+                    session_id: None,
                 },
             )
             .unwrap();
@@ -5436,6 +5453,7 @@ mod tests {
                     effort: None,
                     mode: None,
                     label: None,
+                    session_id: None,
                 },
             )
             .unwrap();
@@ -5761,5 +5779,71 @@ mod tests {
         app.handle_clipboard_image(Ok(Some(ClipboardImage::File(file))));
         assert_eq!(app.input.text(), "[Image #1]");
         assert!(app.message().is_some_and(|m| m.contains("as file link")));
+    }
+
+    #[test]
+    fn restore_is_lazy_preserves_session_id_and_persists_on_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let cwd = dir.path().to_path_buf();
+        store
+            .save(
+                "10-claude",
+                &crate::store::Record {
+                    agent: "claude".into(),
+                    cwd: cwd.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("hi".into()), Entry::Agent("yo".into())],
+                    model: Some("sonnet".into()),
+                    effort: None,
+                    mode: None,
+                    label: Some("feature".into()),
+                    session_id: Some("acp-10".into()),
+                },
+            )
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+        app.restore();
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].status, Status::Dormant);
+        assert_eq!(app.sessions[0].acp_session_id.as_deref(), Some("acp-10"));
+        // Restoring lazily must not mutate entries with a stale "does not remember" notice.
+        assert_eq!(app.sessions[0].entries.len(), 2);
+
+        // Emulate Ready with a fallback session id and verify it persists to disk.
+        let client = crate::agent::acp::AcpClient::spawn(
+            "sh",
+            &["-c", "sleep 5"],
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        app.handle_msg(Msg {
+            session: app.sessions[0].id,
+            body: UiMsg::Ready(Box::new(crate::session::ReadyInfo {
+                acp_session_id: "acp-new".into(),
+                resume_outcome: crate::session::ResumeOutcome::Fallback("could not resume".into()),
+                cancel: client.cancel_handle("acp-new"),
+                steer: client.steer_handle("acp-new"),
+                supports_steering: false,
+                embedded_context: false,
+                supports_image: false,
+                models: Default::default(),
+                effort: Default::default(),
+                modes: Default::default(),
+                commands: Vec::new(),
+                usage: None,
+            })),
+        });
+        drop(client);
+        let reloaded = store.load(&cwd);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].1.session_id.as_deref(), Some("acp-new"));
+        assert!(reloaded[0]
+            .1
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Notice(n) if n == "could not resume")));
+        let _ = app.close_all();
     }
 }

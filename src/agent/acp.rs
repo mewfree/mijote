@@ -855,6 +855,8 @@ pub struct AcpClient {
     embedded_context: bool,
     supports_image: bool,
     supports_steering: bool,
+    supports_load_session: bool,
+    supports_resume_session: bool,
 }
 
 impl AcpClient {
@@ -897,6 +899,8 @@ impl AcpClient {
             embedded_context: false,
             supports_image: false,
             supports_steering: false,
+            supports_load_session: false,
+            supports_resume_session: false,
         })
     }
 
@@ -1209,6 +1213,13 @@ impl AcpClient {
             .pointer("/_meta/steering/supported")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.supports_load_session = result
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.supports_resume_session = result
+            .pointer("/agentCapabilities/sessionCapabilities/resume")
+            .is_some_and(|v| v.is_object() || v.as_bool() == Some(true));
         Ok(result
             .pointer("/agentInfo/title")
             .or_else(|| result.pointer("/agentInfo/name"))
@@ -1233,25 +1244,26 @@ impl AcpClient {
         self.supports_steering
     }
 
-    pub fn new_session(&mut self, cwd: &Path) -> Result<String, AcpError> {
-        self.new_session_with_meta(cwd, None)
+    /// Whether the agent advertised `agentCapabilities.loadSession` (`session/load`).
+    pub fn supports_load_session(&self) -> bool {
+        self.supports_load_session
     }
 
-    pub fn new_session_with_meta(
-        &mut self,
-        cwd: &Path,
-        meta: Option<Value>,
-    ) -> Result<String, AcpError> {
+    /// Whether the agent advertised `agentCapabilities.sessionCapabilities.resume`
+    /// (`session/resume`, restoring context without replaying transcript history).
+    pub fn supports_resume_session(&self) -> bool {
+        self.supports_resume_session
+    }
+
+    fn reset_session_state(&mut self) {
         self.commands.clear();
         self.usage = None;
-        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
-        if let Some(m) = meta {
-            params["_meta"] = m;
-        }
-        let result = self.call_quiet("session/new", params)?;
         self.models = ModelState::default();
         self.effort = EffortState::default();
         self.modes = SessionModeState::default();
+    }
+
+    fn apply_session_setup_response(&mut self, result: &Value) {
         if let Some(opts) = result.get("configOptions") {
             if let Some(m) = ModelState::from_config_options(opts) {
                 self.models = m;
@@ -1277,11 +1289,92 @@ impl AcpClient {
         if let Some(cmds) = result.get("availableCommands").filter(|v| v.is_array()) {
             self.commands = parse_available_commands(cmds);
         }
+    }
+
+    pub fn new_session(&mut self, cwd: &Path) -> Result<String, AcpError> {
+        self.new_session_with_meta(cwd, None)
+    }
+
+    pub fn new_session_with_meta(
+        &mut self,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<String, AcpError> {
+        self.reset_session_state();
+        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        let result = self.call_quiet("session/new", params)?;
+        self.apply_session_setup_response(&result);
         result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| AcpError::Protocol("session/new: missing sessionId".into()))
+    }
+
+    /// Reattach to an existing ACP session without replaying transcript history
+    /// (requires `agentCapabilities.sessionCapabilities.resume`).
+    #[allow(dead_code)]
+    pub fn resume_session(&mut self, session_id: &str, cwd: &Path) -> Result<String, AcpError> {
+        self.resume_session_with_meta(session_id, cwd, None)
+    }
+
+    pub fn resume_session_with_meta(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<String, AcpError> {
+        self.reset_session_state();
+        let mut params = json!({
+            "sessionId": session_id,
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": [],
+        });
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        let result = self.call_quiet("session/resume", params)?;
+        self.apply_session_setup_response(&result);
+        Ok(result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_string())
+    }
+
+    /// Reload an existing ACP session (requires `agentCapabilities.loadSession`).
+    /// Historical replay notifications are absorbed while still updating
+    /// config options, commands, and usage.
+    #[allow(dead_code)]
+    pub fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<String, AcpError> {
+        self.load_session_with_meta(session_id, cwd, None)
+    }
+
+    pub fn load_session_with_meta(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<String, AcpError> {
+        self.reset_session_state();
+        let mut params = json!({
+            "sessionId": session_id,
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": [],
+        });
+        if let Some(m) = meta {
+            params["_meta"] = m;
+        }
+        let result = self.call_quiet("session/load", params)?;
+        self.apply_session_setup_response(&result);
+        Ok(result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_string())
     }
 
     /// Models the agent advertised in `session/new` (empty if none).
@@ -3643,5 +3736,79 @@ for line in sys.stdin:
             out,
             "text:look at [Image #1] [Image #2]|image:image/png:iVBORw==:|image:image/jpeg:/9j/:file:///tmp/shot.jpg"
         );
+    }
+
+    #[test]
+    fn session_resume_and_load_capabilities_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":1,
+            "agentCapabilities":{
+                "loadSession":True,
+                "sessionCapabilities":{"resume":{}}
+            },
+            "agentInfo":{"name":"fake-resume"}
+        }}), flush=True)
+    elif m == "session/resume":
+        p = msg["params"]
+        assert p["sessionId"] == "sess-42", p
+        assert p["mcpServers"] == [], p
+        assert p.get("_meta", {}).get("tag") == "r", p
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"M1"}]},
+            "availableCommands":[{"name":"compact","description":"Compact"}]
+        }}), flush=True)
+    elif m == "session/load":
+        p = msg["params"]
+        assert p["sessionId"] == "sess-99", p
+        # Replay old transcript chunk (absorbed) + live usage & commands notifications.
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"sess-99",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old replay"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"sess-99",
+            "update":{"sessionUpdate":"usage_update","used":1200,"size":100000}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"sess-99",
+            "update":{"sessionUpdate":"available_commands_update","availableCommands":[
+                {"name":"review","description":"Review diff"}
+            ]}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"}]}
+        }}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        client.initialize().unwrap();
+        assert!(client.supports_resume_session());
+        assert!(client.supports_load_session());
+
+        let sid = client
+            .resume_session_with_meta("sess-42", dir.path(), Some(json!({"tag": "r"})))
+            .unwrap();
+        assert_eq!(sid, "sess-42");
+        assert_eq!(client.models().current.as_deref(), Some("m1"));
+        assert_eq!(client.commands().len(), 1);
+        assert_eq!(client.commands()[0].name, "compact");
+
+        let sid2 = client
+            .load_session_with_meta("sess-99", dir.path(), None)
+            .unwrap();
+        assert_eq!(sid2, "sess-99");
+        assert_eq!(client.modes().current.as_deref(), Some("plan"));
+        assert_eq!(
+            client.usage().map(|u| (u.used, u.size)),
+            Some((1200, 100000))
+        );
+        assert_eq!(client.commands().len(), 1);
+        assert_eq!(client.commands()[0].name, "review");
     }
 }

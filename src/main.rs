@@ -727,6 +727,7 @@ mod tests {
             effort: None,
             mode: None,
             label: None,
+            session_id: None,
         };
         store.save("1-claude", &rec).unwrap();
 

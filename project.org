@@ -17,9 +17,6 @@ Removed =gemini= from =agent::KNOWN= now that Antigravity (=agy acp=) is support
 ** TODO ACP: authentication
 Handle =authMethods= from =initialize= and call =authenticate=, or surface a clear "log in with the CLI first" message when =session/new= fails with auth errors.
 
-** TODO ACP: resume agent context and lazy restore
-Store the ACP session id in =store::Record= and call =session/load= (or =session/resume=) when advertised so =--resume= restores live agent context instead of starting cold. Also spawn restored agents lazily on first prompt rather than eagerly at startup.
-
 ** TODO Verify Codex end to end
 Exercise =codex-acp= against a real Codex login/API key and verify model, effort, session mode, and usage reporting parity with Claude Code and Antigravity.
 
@@ -110,6 +107,9 @@ Stdio ACP client (=src/agent/acp.rs=: initialize, session/new, prompt streaming,
 
 ** DONE Session persistence and startup defaults
 Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopen, fresh cwd session on startup using the last-used agent (=last-agent=), direct picker / auto-spawn when empty, and per-project prompt history (=sessions/history/=).
+
+** DONE ACP: resume agent context and lazy restore
+Persisted ACP =session_id= in =store::Record=, capability-negotiated =session/resume= (preferred, no replay) and =session/load= with fallback to =session/new=, lazy =Status::Dormant= restore that spawns workers on first prompt/wake, and in-place reconnect on failed sessions.
 
 ** DONE Git worktrees
 Optional per-session worktrees (=leader + n=, branch =mijote/<agent>-<n>= under =$MIJOTE_HOME/worktrees/<repo>/=) or current directory (=leader + N=), live dirty (=*=) / ahead (=+N=) indicators, auto-removal of untouched worktrees, and interactive =[y/N]= delete prompt on exit for kept worktrees.

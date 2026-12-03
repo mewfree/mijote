@@ -300,6 +300,7 @@ fn elapsed(s: &Session) -> String {
 
 fn status_glyph(s: Status) -> (&'static str, Color) {
     match s {
+        Status::Dormant => ("○", Color::DarkGray),
         Status::Starting => ("◌", WARN),
         Status::Idle => ("●", OK),
         Status::Running => ("●", ACCENT),
@@ -310,6 +311,7 @@ fn status_glyph(s: Status) -> (&'static str, Color) {
 
 fn status_label(s: &Session) -> (String, Color) {
     match s.status {
+        Status::Dormant => ("standby".into(), Color::DarkGray),
         Status::Starting => ("starting…".into(), WARN),
         Status::Idle => ("idle".into(), OK),
         Status::Running => (format!("working {}", elapsed(s)), ACCENT),
@@ -1532,9 +1534,17 @@ fn transcript_lines_with_links(
     }
 }
 
-/// Trailing "the agent is busy" line, so a long silent turn never looks hung.
+/// Trailing status line for busy or lazily-restored sessions.
 fn activity_line(s: &Session) -> Option<Line<'static>> {
     match s.status {
+        Status::Dormant => {
+            let msg = if s.acp_session_id.is_some() {
+                "  ○ standby — send a prompt to resume agent context"
+            } else {
+                "  ○ standby — send a prompt to start a fresh agent"
+            };
+            Some(Line::styled(msg, DIM))
+        }
         Status::Running => Some(Line::from(vec![
             Span::styled(format!("  {} ", spinner(s)), Style::new().fg(ACCENT)),
             Span::styled(format!("working… {}", elapsed(s)), DIM),
@@ -1664,6 +1674,7 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         app.trace_toggles.borrow_mut().clear();
         render_logo(f, inner);
         let msg = match s.status {
+            Status::Dormant => Some("standby — send a prompt to start the agent"),
             Status::Starting => Some("starting agent (first run may install the adapter)…"),
             Status::Failed => Some("agent failed to start"),
             _ => None,
@@ -1867,6 +1878,16 @@ fn prompt_action_hint(s: &Session, input_empty: bool, max_width: usize) -> Optio
         vec![
             hint_line(&[("Enter", "queue until ready")]),
             hint_line(&[("Enter", "queue")]),
+        ]
+    } else if s.status == Status::Dormant {
+        let action = if s.acp_session_id.is_some() {
+            "resume & send"
+        } else {
+            "start & send"
+        };
+        vec![
+            hint_line(&[("Enter", action)]),
+            hint_line(&[("Enter", "send")]),
         ]
     } else if s.status == Status::Idle && !s.queue.is_empty() && input_empty {
         vec![
@@ -6011,5 +6032,37 @@ mod tests {
         term.draw(|f| render(f, &app)).unwrap();
         let help_screen = dump(&term);
         assert!(help_screen.contains("C-v / Alt-v"), "{help_screen}");
+    }
+
+    #[test]
+    fn render_shows_dormant_standby_status_and_resume_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            dir.path().join("wt"),
+            crate::store::Store::new(dir.path().join("sessions")),
+            tx,
+        );
+        let (mut s, _) = Session::detached(0, find("claude").unwrap());
+        s.status = Status::Dormant;
+        s.acp_session_id = Some("acp-123".into());
+        s.entries.push(Entry::User("earlier".into()));
+        s.entries.push(Entry::Agent("done".into()));
+        app.sessions.push(s);
+
+        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&term);
+        assert!(screen.contains("standby"), "{screen}");
+        assert!(screen.contains("resume agent context"), "{screen}");
+        assert!(screen.contains("resume & send"), "{screen}");
+
+        // Without a saved ACP session id, wording clarifies a fresh agent will start.
+        app.sessions[0].acp_session_id = None;
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen2 = dump(&term);
+        assert!(screen2.contains("start a fresh agent"), "{screen2}");
+        assert!(screen2.contains("start & send"), "{screen2}");
     }
 }

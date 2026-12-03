@@ -37,6 +37,8 @@ pub enum Entry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
+    /// Restored from disk; worker thread will spawn lazily on first prompt or wake.
+    Dormant,
     Starting,
     Idle,
     Running,
@@ -242,8 +244,21 @@ fn sum_token_usage<'a>(iter: impl Iterator<Item = &'a TokenUsage>) -> TokenUsage
 }
 
 /// Handshake payload sent when a session's ACP worker finishes startup.
+/// How a worker established its ACP session on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// Fresh session created with `session/new` (no prior ACP session id).
+    Fresh,
+    /// Reconnected to an existing ACP session via `session/resume` or `session/load`.
+    Resumed,
+    /// Attempted to resume a prior ACP session id, but fell back to `session/new`.
+    Fallback(String),
+}
+
 #[derive(Debug)]
 pub struct ReadyInfo {
+    pub acp_session_id: String,
+    pub resume_outcome: ResumeOutcome,
     pub cancel: CancelHandle,
     pub steer: SteerHandle,
     pub supports_steering: bool,
@@ -415,6 +430,10 @@ pub struct Session {
     pub commands: Vec<AvailableCommand>,
     /// Live context window, cost, and token usage reported by the agent.
     pub usage: SessionUsage,
+    /// ACP session id returned by the agent (persisted for `session/resume` / `session/load`).
+    pub acp_session_id: Option<String>,
+    /// True when restored from an on-disk record without an active worker yet.
+    restored_from_disk: bool,
     /// Working directory of the agent (worktree path or launch cwd).
     dir: PathBuf,
     /// Whether the agent advertised `promptCapabilities.embeddedContext`.
@@ -435,6 +454,7 @@ pub struct Session {
     pending_steers: VecDeque<QueuedPrompt>,
     cancel: Option<CancelHandle>,
     steer: Option<SteerHandle>,
+    ui_tx: Option<Sender<Msg>>,
     cmd_tx: Sender<WorkerCmd>,
     perm_tx: Sender<Option<String>>,
     question_tx: Sender<ElicitationResponse>,
@@ -456,19 +476,92 @@ impl Session {
         mode: Option<String>,
         ui_tx: Sender<Msg>,
     ) -> Self {
+        let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
+        s.worktree = worktree;
+        s.refresh_worktree_state();
+        s.preferred_model = model;
+        s.preferred_effort = effort;
+        s.preferred_mode = mode;
+        s.ui_tx = Some(ui_tx);
+        s.status = Status::Dormant;
+        s.wake();
+        s
+    }
+
+    /// Reconstruct a session from a persisted `Record` without spawning its
+    /// agent process yet. The worker launches lazily on the first prompt or
+    /// explicit `wake()`, attempting ACP `session/resume` or `session/load`
+    /// when `rec.session_id` is present.
+    pub fn restored(
+        id: usize,
+        key: String,
+        spec: &'static AgentSpec,
+        cwd: PathBuf,
+        worktree: Option<Worktree>,
+        rec: Record,
+        ui_tx: Sender<Msg>,
+    ) -> Self {
+        let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (perm_tx, _perm_rx) = mpsc::channel();
+        let (question_tx, _question_rx) = mpsc::channel();
+        let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
+        s.key = key;
+        s.label = rec.label;
+        s.entries = rec.entries;
+        s.status = Status::Dormant;
+        s.worktree = worktree;
+        s.refresh_worktree_state();
+        s.preferred_model = rec.model;
+        s.preferred_effort = rec.effort;
+        s.preferred_mode = rec.mode;
+        s.acp_session_id = rec.session_id;
+        s.restored_from_disk = true;
+        s.ui_tx = Some(ui_tx);
+        s
+    }
+
+    /// Spawn the worker thread for a `Dormant` (or `Failed`) session.
+    /// Returns `true` if a new worker was launched.
+    pub fn wake(&mut self) -> bool {
+        if !matches!(self.status, Status::Dormant | Status::Failed) {
+            return false;
+        }
+        let Some(ui_tx) = self.ui_tx.clone() else {
+            return false;
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (perm_tx, perm_rx) = mpsc::channel();
         let (question_tx, question_rx) = mpsc::channel();
-        let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
-        let worker_dir = dir.clone();
-        let preferred_model = model.clone();
-        let preferred_effort = effort.clone();
-        let preferred_mode = mode.clone();
+        let id = self.id;
+        let spec = self.spec;
+        let worker_dir = self.dir.clone();
+        let resume_session_id = self.acp_session_id.clone();
+        let preferred_model = self
+            .models
+            .current
+            .clone()
+            .or_else(|| self.preferred_model.clone());
+        let preferred_effort = self
+            .effort
+            .current
+            .clone()
+            .or_else(|| self.preferred_effort.clone());
+        let preferred_mode = self
+            .modes
+            .current
+            .clone()
+            .or_else(|| self.preferred_mode.clone());
         let handle = thread::spawn(move || {
             worker(
                 id,
                 spec,
                 worker_dir,
+                resume_session_id,
                 preferred_model,
                 preferred_effort,
                 preferred_mode,
@@ -478,14 +571,16 @@ impl Session {
                 question_rx,
             )
         });
-        let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
-        s.worktree = worktree;
-        s.refresh_worktree_state();
-        s.preferred_model = model;
-        s.preferred_effort = effort;
-        s.preferred_mode = mode;
-        s.thread = Some(handle);
-        s
+        self.cmd_tx = cmd_tx;
+        self.perm_tx = perm_tx;
+        self.question_tx = question_tx;
+        self.cancel = None;
+        self.steer = None;
+        self.pending = None;
+        self.pending_question = None;
+        self.status = Status::Starting;
+        self.thread = Some(handle);
+        true
     }
 
     fn new(
@@ -518,6 +613,8 @@ impl Session {
             preferred_mode: None,
             commands: Vec::new(),
             usage: SessionUsage::default(),
+            acp_session_id: None,
+            restored_from_disk: false,
             dir,
             embedded_context: false,
             supports_image: false,
@@ -527,6 +624,7 @@ impl Session {
             pending_steers: VecDeque::new(),
             cancel: None,
             steer: None,
+            ui_tx: None,
             cmd_tx,
             perm_tx,
             question_tx,
@@ -604,6 +702,7 @@ impl Session {
                 .clone()
                 .or_else(|| self.preferred_mode.clone()),
             label: self.label.clone(),
+            session_id: self.acp_session_id.clone(),
         }
     }
 
@@ -749,11 +848,18 @@ impl Session {
         let _ = self.cmd_tx.send(WorkerCmd::Prompt(prompt));
     }
 
-    /// Submit a prompt normally: sends immediately when idle, otherwise appends
-    /// to the session's FIFO queue (including while `Status::Starting`).
+    /// Submit a prompt normally: sends immediately when idle, wakes a dormant
+    /// or failed session on demand, otherwise appends to the session's FIFO
+    /// queue (including while `Status::Starting`).
     pub fn queue_prompt(&mut self, prompt: QueuedPrompt) -> SubmitOutcome {
-        if self.status == Status::Failed {
-            return SubmitOutcome::Rejected;
+        if matches!(self.status, Status::Dormant | Status::Failed) {
+            if self.wake() {
+                self.queue.push_back(prompt);
+                return SubmitOutcome::Queued;
+            }
+            if self.status == Status::Failed {
+                return SubmitOutcome::Rejected;
+            }
         }
         if self.can_prompt() {
             self.send_prompt(prompt);
@@ -766,20 +872,28 @@ impl Session {
 
     /// Submit a prompt immediately:
     /// - When idle: starts a turn right away.
+    /// - When dormant or failed: wakes the worker and prepends the prompt to
+    ///   the front of the queue so it runs on `Ready`.
     /// - When running and the agent supports native ACP steering: injects via
     ///   `_session/steering` without cancelling the turn.
     /// - When running without steering: cancels the active turn and prepends
     ///   the prompt to the front of the queue so it dispatches on settlement.
     /// - When starting: prepends to the front of the queue so it runs on `Ready`.
     pub fn send_now(&mut self, prompt: QueuedPrompt) -> SubmitOutcome {
-        if self.status == Status::Failed {
-            return SubmitOutcome::Rejected;
+        if matches!(self.status, Status::Dormant | Status::Failed) {
+            if self.wake() {
+                self.queue.push_front(prompt);
+                return SubmitOutcome::Queued;
+            }
+            if self.status == Status::Failed {
+                return SubmitOutcome::Rejected;
+            }
         }
         if self.can_prompt() {
             self.send_prompt(prompt);
             return SubmitOutcome::Sent;
         }
-        if self.status == Status::Starting {
+        if matches!(self.status, Status::Starting | Status::Dormant) {
             self.queue.push_front(prompt);
             return SubmitOutcome::Queued;
         }
@@ -948,6 +1062,8 @@ impl Session {
         match body {
             UiMsg::Closed(_) => {}
             UiMsg::Ready(info) => {
+                let info = *info;
+                self.acp_session_id = Some(info.acp_session_id);
                 self.cancel = Some(info.cancel);
                 self.steer = Some(info.steer);
                 self.supports_steering = info.supports_steering;
@@ -963,6 +1079,22 @@ impl Session {
                 self.commands = info.commands;
                 if let Some(u) = info.usage {
                     self.usage.apply_update(u);
+                }
+                let restored_from_disk = std::mem::take(&mut self.restored_from_disk);
+                match info.resume_outcome {
+                    ResumeOutcome::Resumed => {
+                        self.entries
+                            .push(Entry::Notice("resumed previous session context".into()));
+                    }
+                    ResumeOutcome::Fallback(reason) => {
+                        self.entries.push(Entry::Notice(reason));
+                    }
+                    ResumeOutcome::Fresh if restored_from_disk => {
+                        self.entries.push(Entry::Notice(
+                            "restored from a previous run; the agent does not remember it".into(),
+                        ));
+                    }
+                    ResumeOutcome::Fresh => {}
                 }
                 self.dispatch_next(true);
             }
@@ -1169,11 +1301,71 @@ impl Drop for Session {
     }
 }
 
+/// Establish an ACP session on `client`: prefer `session/resume` (no history
+/// replay) then `session/load` when `resume_session_id` is given and supported,
+/// falling back cleanly to `session/new` if unsupported or rejected.
+pub(crate) fn open_or_resume_session(
+    client: &mut AcpClient,
+    spec_name: &str,
+    cwd: &std::path::Path,
+    resume_session_id: Option<&str>,
+    session_meta: Option<serde_json::Value>,
+) -> Result<(String, ResumeOutcome), String> {
+    if let Some(want_sid) = resume_session_id {
+        if client.supports_resume_session() {
+            match client.resume_session_with_meta(want_sid, cwd, session_meta.clone()) {
+                Ok(sid) => return Ok((sid, ResumeOutcome::Resumed)),
+                Err(e) => {
+                    let sid = client
+                        .new_session_with_meta(cwd, session_meta)
+                        .map_err(|ne| ne.to_string())?;
+                    return Ok((
+                        sid,
+                        ResumeOutcome::Fallback(format!(
+                            "could not resume previous session ({e}); started a fresh agent"
+                        )),
+                    ));
+                }
+            }
+        }
+        if client.supports_load_session() {
+            match client.load_session_with_meta(want_sid, cwd, session_meta.clone()) {
+                Ok(sid) => return Ok((sid, ResumeOutcome::Resumed)),
+                Err(e) => {
+                    let sid = client
+                        .new_session_with_meta(cwd, session_meta)
+                        .map_err(|ne| ne.to_string())?;
+                    return Ok((
+                        sid,
+                        ResumeOutcome::Fallback(format!(
+                            "could not load previous session ({e}); started a fresh agent"
+                        )),
+                    ));
+                }
+            }
+        }
+        let sid = client
+            .new_session_with_meta(cwd, session_meta)
+            .map_err(|e| e.to_string())?;
+        return Ok((
+            sid,
+            ResumeOutcome::Fallback(format!(
+                "{spec_name} does not support session resume; started a fresh agent"
+            )),
+        ));
+    }
+    let sid = client
+        .new_session_with_meta(cwd, session_meta)
+        .map_err(|e| e.to_string())?;
+    Ok((sid, ResumeOutcome::Fresh))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     id: usize,
     spec: &'static AgentSpec,
     cwd: PathBuf,
+    resume_session_id: Option<String>,
     preferred_model: Option<String>,
     preferred_effort: Option<String>,
     preferred_mode: Option<String>,
@@ -1200,9 +1392,13 @@ fn worker(
                 },
             })
         });
-        let sid = client
-            .new_session_with_meta(&cwd, session_meta)
-            .map_err(|e| e.to_string())?;
+        let (sid, resume_outcome) = open_or_resume_session(
+            &mut client,
+            spec.name,
+            &cwd,
+            resume_session_id.as_deref(),
+            session_meta,
+        )?;
         // Re-apply a restored model first (changing models may update available
         // effort levels), then re-apply any restored effort level and mode.
         if let Some(want) = preferred_model {
@@ -1231,6 +1427,8 @@ fn worker(
             }
         }
         send(UiMsg::Ready(Box::new(ReadyInfo {
+            acp_session_id: sid.clone(),
+            resume_outcome,
             cancel: client.cancel_handle(&sid),
             steer: client.steer_handle(&sid),
             supports_steering: client.supports_steering(),
@@ -2041,6 +2239,8 @@ mod tests {
         let cancel = client.cancel_handle("s1");
         let steer = client.steer_handle("s1");
         s.apply(UiMsg::Ready(Box::new(ReadyInfo {
+            acp_session_id: "s1".into(),
+            resume_outcome: ResumeOutcome::Fresh,
             cancel,
             steer,
             supports_steering: false,
@@ -2231,5 +2431,137 @@ mod tests {
             .entries
             .iter()
             .any(|e| matches!(e, Entry::Notice(n) if n.contains("omitted 1 clipboard image"))));
+    }
+
+    #[test]
+    fn open_or_resume_session_prefers_resume_then_load_then_falls_back_to_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |caps: &str, fail_resume: bool| {
+            format!(
+                r#"
+import json, sys
+caps = json.loads({caps:?})
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{
+            "protocolVersion":1,
+            "agentCapabilities":caps,
+            "agentInfo":{{"name":"fake"}}
+        }}}}), flush=True)
+    elif m == "session/resume":
+        if {fail}:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"unknown session"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif m == "session/load":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"fresh-1"}}}}), flush=True)
+"#,
+                fail = if fail_resume { "True" } else { "False" }
+            )
+        };
+
+        // 1. Prefers session/resume when both resume and load are advertised.
+        let s1 = make_script(
+            r#"{"loadSession":true,"sessionCapabilities":{"resume":{}}}"#,
+            false,
+        );
+        let mut c1 = AcpClient::spawn("python3", &["-c", &s1], dir.path()).unwrap();
+        c1.initialize().unwrap();
+        let (sid, outcome) =
+            open_or_resume_session(&mut c1, "Claude", dir.path(), Some("old-1"), None).unwrap();
+        assert_eq!(sid, "old-1");
+        assert_eq!(outcome, ResumeOutcome::Resumed);
+
+        // 2. Uses session/load when only loadSession is advertised.
+        let s2 = make_script(r#"{"loadSession":true}"#, false);
+        let mut c2 = AcpClient::spawn("python3", &["-c", &s2], dir.path()).unwrap();
+        c2.initialize().unwrap();
+        let (sid, outcome) =
+            open_or_resume_session(&mut c2, "Claude", dir.path(), Some("old-2"), None).unwrap();
+        assert_eq!(sid, "old-2");
+        assert_eq!(outcome, ResumeOutcome::Resumed);
+
+        // 3. Falls back to session/new when session/resume returns an RPC error.
+        let s3 = make_script(r#"{"sessionCapabilities":{"resume":{}}}"#, true);
+        let mut c3 = AcpClient::spawn("python3", &["-c", &s3], dir.path()).unwrap();
+        c3.initialize().unwrap();
+        let (sid, outcome) =
+            open_or_resume_session(&mut c3, "Claude", dir.path(), Some("gone"), None).unwrap();
+        assert_eq!(sid, "fresh-1");
+        assert!(matches!(outcome, ResumeOutcome::Fallback(ref m) if m.contains("unknown session")));
+
+        // 4. Falls back to session/new when neither capability is advertised.
+        let s4 = make_script(r#"{}"#, false);
+        let mut c4 = AcpClient::spawn("python3", &["-c", &s4], dir.path()).unwrap();
+        c4.initialize().unwrap();
+        let (sid, outcome) =
+            open_or_resume_session(&mut c4, "Codex", dir.path(), Some("old-3"), None).unwrap();
+        assert_eq!(sid, "fresh-1");
+        assert!(matches!(
+            outcome,
+            ResumeOutcome::Fallback(ref m) if m.contains("does not support session resume")
+        ));
+    }
+
+    #[test]
+    fn restored_session_starts_dormant_preserves_session_id_and_applies_resume_outcome() {
+        let (tx, _rx) = mpsc::channel();
+        let rec = Record {
+            agent: "claude".into(),
+            cwd: PathBuf::from("/proj"),
+            worktree: None,
+            entries: vec![Entry::User("hi".into()), Entry::Agent("hello".into())],
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+            mode: Some("plan".into()),
+            label: Some("demo".into()),
+            session_id: Some("acp-77".into()),
+        };
+        let mut s = Session::restored(
+            1,
+            "100-claude".into(),
+            find("claude").unwrap(),
+            PathBuf::from("/proj"),
+            None,
+            rec,
+            tx,
+        );
+        assert_eq!(s.status, Status::Dormant);
+        assert!(s.thread.is_none());
+        assert_eq!(s.acp_session_id.as_deref(), Some("acp-77"));
+        // Persisting while still dormant preserves session_id and preferred settings.
+        let saved = s.record(std::path::Path::new("/proj"));
+        assert_eq!(saved.session_id.as_deref(), Some("acp-77"));
+        assert_eq!(saved.model.as_deref(), Some("sonnet"));
+        assert_eq!(saved.effort.as_deref(), Some("high"));
+        assert_eq!(saved.mode.as_deref(), Some("plan"));
+
+        // Ready with Resumed logs a confirmation notice and keeps acp_session_id.
+        let client = AcpClient::spawn("sh", &["-c", "sleep 5"], std::path::Path::new(".")).unwrap();
+        s.apply(UiMsg::Ready(Box::new(ReadyInfo {
+            acp_session_id: "acp-77".into(),
+            resume_outcome: ResumeOutcome::Resumed,
+            cancel: client.cancel_handle("acp-77"),
+            steer: client.steer_handle("acp-77"),
+            supports_steering: false,
+            embedded_context: false,
+            supports_image: false,
+            models: ModelState::default(),
+            effort: EffortState::default(),
+            modes: SessionModeState::default(),
+            commands: Vec::new(),
+            usage: None,
+        })));
+        drop(client);
+        assert_eq!(s.status, Status::Idle);
+        assert_eq!(s.acp_session_id.as_deref(), Some("acp-77"));
+        assert_eq!(
+            s.entries.last(),
+            Some(&Entry::Notice("resumed previous session context".into()))
+        );
     }
 }
