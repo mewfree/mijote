@@ -560,6 +560,8 @@ pub struct App {
     pub history_filtered: Vec<usize>,
     /// Live search query inside `Mode::History`.
     pub history_query: String,
+    /// Whether the search input inside `Mode::History` is focused (`/` enters, `Esc` exits).
+    pub history_searching: bool,
     /// Cursor index into `history_filtered`.
     pub history_cursor: usize,
     /// When `false`, `Mode::History` filters to `self.cwd`; when `true`, shows all directories.
@@ -659,6 +661,7 @@ impl App {
             history_items: Vec::new(),
             history_filtered: Vec::new(),
             history_query: String::new(),
+            history_searching: false,
             history_cursor: 0,
             history_all_dirs: false,
             scroll: 0,
@@ -3507,6 +3510,7 @@ impl App {
             .collect();
         if reset_scope {
             self.history_query.clear();
+            self.history_searching = false;
             let has_local = self
                 .history_items
                 .iter()
@@ -3550,39 +3554,95 @@ impl App {
     fn handle_history(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let n = self.history_filtered.len();
+        if self.history_searching {
+            match key.code {
+                KeyCode::Esc => self.history_searching = false,
+                KeyCode::Enter => self.reopen_history_selected(),
+                KeyCode::Tab => {
+                    self.history_all_dirs = !self.history_all_dirs;
+                    self.refilter_history();
+                }
+                KeyCode::Down if n > 0 => {
+                    self.history_cursor = (self.history_cursor + 1) % n;
+                }
+                KeyCode::Up if n > 0 => {
+                    self.history_cursor = (self.history_cursor + n - 1) % n;
+                }
+                KeyCode::Char('j' | 'n') if ctrl && n > 0 => {
+                    self.history_cursor = (self.history_cursor + 1) % n;
+                }
+                KeyCode::Char('k' | 'p') if ctrl && n > 0 => {
+                    self.history_cursor = (self.history_cursor + n - 1) % n;
+                }
+                KeyCode::Delete => self.delete_history_selected(),
+                KeyCode::Char('x') if ctrl => self.delete_history_selected(),
+                KeyCode::Backspace => {
+                    self.history_query.pop();
+                    self.history_cursor = 0;
+                    self.refilter_history();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.history_query.clear();
+                    self.history_cursor = 0;
+                    self.refilter_history();
+                }
+                KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                    self.history_query.push(c);
+                    self.history_cursor = 0;
+                    self.refilter_history();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
-            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Esc => {
+                if !self.history_query.is_empty() {
+                    self.history_query.clear();
+                    self.history_cursor = 0;
+                    self.refilter_history();
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Char('q') if !ctrl => self.mode = Mode::Normal,
+            KeyCode::Char('/') if !ctrl => self.history_searching = true,
             KeyCode::Enter => self.reopen_history_selected(),
             KeyCode::Tab => {
                 self.history_all_dirs = !self.history_all_dirs;
                 self.refilter_history();
             }
-            KeyCode::Down if n > 0 => {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
                 self.history_cursor = (self.history_cursor + 1) % n;
             }
-            KeyCode::Up if n > 0 => {
+            KeyCode::Up | KeyCode::Char('k') if n > 0 => {
                 self.history_cursor = (self.history_cursor + n - 1) % n;
             }
-            KeyCode::Char('j' | 'n') if ctrl && n > 0 => {
+            KeyCode::Char('n') if ctrl && n > 0 => {
                 self.history_cursor = (self.history_cursor + 1) % n;
             }
-            KeyCode::Char('k' | 'p') if ctrl && n > 0 => {
+            KeyCode::Char('p') if ctrl && n > 0 => {
                 self.history_cursor = (self.history_cursor + n - 1) % n;
             }
-            KeyCode::Delete => self.delete_history_selected(),
-            KeyCode::Char('x') if ctrl => self.delete_history_selected(),
-            KeyCode::Backspace => {
-                self.history_query.pop();
-                self.refilter_history();
+            KeyCode::Char('g') | KeyCode::Home if !ctrl && n > 0 => {
+                self.history_cursor = 0;
             }
-            KeyCode::Char('u') if ctrl => {
+            KeyCode::Char('G') | KeyCode::End if !ctrl && n > 0 => {
+                self.history_cursor = n - 1;
+            }
+            KeyCode::PageDown if n > 0 => {
+                self.history_cursor = (self.history_cursor + 5).min(n - 1);
+            }
+            KeyCode::PageUp if n > 0 => {
+                self.history_cursor = self.history_cursor.saturating_sub(5);
+            }
+            KeyCode::Char('u') if ctrl && !self.history_query.is_empty() => {
                 self.history_query.clear();
+                self.history_cursor = 0;
                 self.refilter_history();
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                self.history_query.push(c);
-                self.refilter_history();
-            }
+            KeyCode::Delete | KeyCode::Char('x') => self.delete_history_selected(),
             _ => {}
         }
     }
@@ -3612,6 +3672,7 @@ impl App {
             return;
         };
         if let Some(pos) = self.sessions.iter().position(|s| s.key == item.key) {
+            self.history_searching = false;
             self.switch_to(pos);
             self.set_message(format!(
                 "switched to {}",
@@ -3669,6 +3730,7 @@ impl App {
         self.clear_completions();
         self.sync_question_draft();
         self.persist(id);
+        self.history_searching = false;
         self.mode = Mode::Normal;
         self.set_message(format!("reopened {title}"));
     }
@@ -6446,7 +6508,9 @@ mod tests {
         assert!(app.history_all_dirs);
         assert_eq!(app.history_filtered.len(), 2);
 
-        // Typing filters by task/prompt across directories.
+        // Press `/` to focus search input and filter by task/prompt across directories.
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.history_searching);
         for c in "billing".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
@@ -6456,6 +6520,7 @@ mod tests {
         // Enter reopens the cross-directory record lazily while preserving origin_cwd & session_id.
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.history_searching);
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(app.sessions[0].key, "200-codex");
         assert_eq!(app.sessions[0].status, Status::Dormant);
@@ -6495,5 +6560,100 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.sessions.len(), 1);
+    }
+
+    #[test]
+    fn history_browser_vim_navigation_and_optional_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        for (key_name, label, task, ts) in [
+            ("100-claude", "alpha", "auth", 1_000),
+            ("200-claude", "beta", "auth", 2_000),
+            ("300-codex", "gamma", "billing", 3_000),
+        ] {
+            store
+                .save(
+                    key_name,
+                    &crate::store::Record {
+                        agent: if key_name.contains("codex") {
+                            "codex".into()
+                        } else {
+                            "claude".into()
+                        },
+                        cwd: cwd.clone(),
+                        worktree: None,
+                        entries: vec![Entry::User(format!("work on {label}"))],
+                        model: None,
+                        effort: None,
+                        mode: None,
+                        label: Some(label.into()),
+                        session_id: None,
+                        task: Some(task.into()),
+                        closed: true,
+                        updated_at: Some(ts),
+                    },
+                )
+                .unwrap();
+        }
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd, dir.path().join("wt"), store.clone(), tx);
+
+        // Opening history lands in browse mode (search input not focused).
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.mode, Mode::History);
+        assert!(!app.history_searching);
+        assert_eq!(app.history_filtered.len(), 3);
+        assert_eq!(app.history_cursor, 0);
+
+        // j / k move the selection with wrap-around without typing into search.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_cursor, 1);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_cursor, 2);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_cursor, 0);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.history_cursor, 2);
+        assert!(app.history_query.is_empty());
+
+        // g / G jump to top and bottom.
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.history_cursor, 0);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.history_cursor, 2);
+
+        // `/` focuses search; typing filters live, and `Esc` returns to browse mode keeping the filter.
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.history_searching);
+        for c in "auth".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.history_filtered.len(), 2);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.history_searching);
+        assert_eq!(app.history_query, "auth");
+        assert_eq!(app.history_filtered.len(), 2);
+
+        // Now `j` navigates within the filtered results.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_cursor, 1);
+
+        // `Esc` in browse mode clears an active filter first, then closes on the next `Esc`.
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::History);
+        assert!(app.history_query.is_empty());
+        assert_eq!(app.history_filtered.len(), 3);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Reopen, delete selected item with `x` in browse mode, and close with `q`.
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(store.load_all().len(), 2);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

@@ -2795,16 +2795,29 @@ fn render_history(f: &mut Frame, app: &App) {
     };
     let desired_h = (app.history_filtered.len().clamp(3, 14) + 6) as u16;
     let area = centered(f.area(), 92, desired_h);
-    let block = modal(
-        title,
-        ACCENT,
+    let hints = if app.history_searching {
         hint_line(&[
             ("Enter", "open"),
             ("Tab", scope_hint),
             ("^X", "delete"),
-            ("Esc", "close"),
-        ]),
-    );
+            ("Esc", "browse"),
+        ])
+    } else {
+        let esc_hint = if app.history_query.is_empty() {
+            "close"
+        } else {
+            "clear"
+        };
+        hint_line(&[
+            ("j/k", "move"),
+            ("/", "search"),
+            ("Enter", "open"),
+            ("Tab", scope_hint),
+            ("x", "delete"),
+            ("Esc", esc_hint),
+        ])
+    };
+    let block = modal(title, ACCENT, hints);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -2823,23 +2836,37 @@ fn render_history(f: &mut Frame, app: &App) {
     let qlen = app.history_query.chars().count();
     let off = (qlen + 1).saturating_sub(room);
     let visible_q: String = app.history_query.chars().skip(off).collect();
-    let search_line = if app.history_query.is_empty() {
+    let search_line = if app.history_searching {
+        if app.history_query.is_empty() {
+            Line::from(vec![
+                Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled("search by task, label, agent, dir, or prompt…", DIM),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::raw(visible_q),
+            ])
+        }
+    } else if app.history_query.is_empty() {
         Line::from(vec![
-            Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled("search by task, label, agent, dir, or prompt…", DIM),
+            Span::styled("/ ", DIM),
+            Span::styled("press / to search…", DIM),
         ])
     } else {
         Line::from(vec![
-            Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("/ ", Style::new().fg(ACCENT)),
             Span::raw(visible_q),
         ])
     };
     f.render_widget(Paragraph::new(search_line), search_area);
-    let cx = search_area.x + 2 + (qlen - off) as u16;
-    if cx < search_area.right() {
-        let pos = (cx, search_area.y);
-        f.set_cursor_position(pos);
-        app.cursor_pos.set(Some(pos));
+    if app.history_searching {
+        let cx = search_area.x + 2 + (qlen - off) as u16;
+        if cx < search_area.right() {
+            let pos = (cx, search_area.y);
+            f.set_cursor_position(pos);
+            app.cursor_pos.set(Some(pos));
+        }
     }
 
     if list_area.height == 0 {
@@ -6511,6 +6538,23 @@ mod tests {
         assert!(hist_local.contains("investigate timeout"), "{hist_local}");
         assert!(hist_local.contains("↺"), "{hist_local}");
         assert!(hist_local.contains("closed"), "{hist_local}");
+        assert!(hist_local.contains("j/k move"), "{hist_local}");
+        assert!(hist_local.contains("/ search"), "{hist_local}");
+        assert_eq!(app.cursor_pos.get(), None);
+
+        // Pressing `/` focuses the search input and places the cursor there.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('/'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        term.draw(|f| render(f, &app)).unwrap();
+        let hist_search = dump(&term);
+        assert!(hist_search.contains("Esc browse"), "{hist_search}");
+        assert!(app.cursor_pos.get().is_some());
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
 
         // Tab toggles to all dirs and shows the cross-directory record.
         app.handle_key(crossterm::event::KeyEvent::new(

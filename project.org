@@ -109,7 +109,7 @@ Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopen, f
 Persisted ACP =session_id= in =store::Record=, capability-negotiated =session/resume= (preferred, no replay) and =session/load= with fallback to =session/new=, lazy =Status::Dormant= restore that spawns workers on first prompt/wake, and in-place reconnect on failed sessions.
 
 ** DONE Session model: tasks and history browser
-Task grouping on sessions (=leader + T=, =/task=, switcher =t=, grouped switcher headers, =[task]= header badge), archiving closed sessions (=closed= + =updated_at= in =store::Record=), and searchable history modal (=leader + h=, =/history=, =Tab= this-dir/all-dirs scope, =Enter= lazy reopen/switch, =Ctrl-x=/=Del= delete).
+Task grouping on sessions (=leader + T=, =/task=, switcher =t=, grouped switcher headers, =[task]= header badge), archiving closed sessions (=closed= + =updated_at= in =store::Record=), and searchable history modal (=leader + h=, =/history=, vim =j=/=k=/=g=/=G= browsing by default with =/= to focus search, =Tab= this-dir/all-dirs scope, =Enter= lazy reopen/switch, =x=/=Ctrl-x=/=Del= delete, =q=/=Esc= close).
 
 ** DONE Git worktrees
 Optional per-session worktrees (=leader + n=, branch =mijote/<agent>-<n>= under =$MIJOTE_HOME/worktrees/<repo>/=) or current directory (=leader + N=), live dirty (=*=) / ahead (=+N=) indicators, auto-removal of untouched worktrees, and interactive =[y/N]= delete prompt on exit for kept worktrees.
