@@ -38,10 +38,25 @@ pub enum Mode {
     Help,
     /// Renaming a session's label.
     Rename,
+    /// Assigning or changing a session's task group.
+    Task,
+    /// Browsing, searching, and reopening saved sessions across directories.
+    History,
     /// Searching the current session's transcript.
     Search,
     /// Context window & token usage breakdown modal for the current session.
     Usage,
+}
+
+/// One saved session record displayed in `Mode::History`.
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub key: String,
+    pub record: crate::store::Record,
+    /// True when this record is already open in `App::sessions`.
+    pub is_open: bool,
+    /// Short one-line preview extracted from the transcript.
+    pub preview: String,
 }
 
 /// A destructive action waiting for the user to confirm it.
@@ -323,6 +338,18 @@ pub fn session_slash_commands(session: &Session) -> Vec<SlashCommandEntry> {
             input_hint: Some("[mode]".to_string()),
             local: true,
         },
+        SlashCommandEntry {
+            name: "task".to_string(),
+            description: "Assign or clear session task group".to_string(),
+            input_hint: Some("[name]".to_string()),
+            local: true,
+        },
+        SlashCommandEntry {
+            name: "history".to_string(),
+            description: "Browse and reopen saved sessions".to_string(),
+            input_hint: None,
+            local: true,
+        },
     ];
     for cmd in &session.commands {
         if out
@@ -521,6 +548,22 @@ pub struct App {
     pub rename_target: usize,
     /// Mode to return to once `Mode::Rename` closes.
     rename_return: Mode,
+    /// Buffer edited while in `Mode::Task`.
+    pub task_buf: String,
+    /// Index in `sessions` being assigned a task in `Mode::Task`.
+    pub task_target: usize,
+    /// Mode to return to once `Mode::Task` closes.
+    task_return: Mode,
+    /// All saved records loaded for `Mode::History` (newest first).
+    pub history_items: Vec<HistoryEntry>,
+    /// Indices into `history_items` matching the active filter and scope.
+    pub history_filtered: Vec<usize>,
+    /// Live search query inside `Mode::History`.
+    pub history_query: String,
+    /// Cursor index into `history_filtered`.
+    pub history_cursor: usize,
+    /// When `false`, `Mode::History` filters to `self.cwd`; when `true`, shows all directories.
+    pub history_all_dirs: bool,
     /// Lines scrolled up from the bottom of the transcript (0 = follow).
     pub scroll: u16,
     /// Largest useful `scroll`, reported by the last render so scrolling
@@ -610,6 +653,14 @@ impl App {
             rename_buf: String::new(),
             rename_target: 0,
             rename_return: Mode::Normal,
+            task_buf: String::new(),
+            task_target: 0,
+            task_return: Mode::Normal,
+            history_items: Vec::new(),
+            history_filtered: Vec::new(),
+            history_query: String::new(),
+            history_cursor: 0,
+            history_all_dirs: false,
             scroll: 0,
             max_scroll: Cell::new(u16::MAX),
             transcript_height: Cell::new(20),
@@ -724,6 +775,9 @@ impl App {
 
     pub fn handle_msg(&mut self, msg: Msg) {
         if let UiMsg::Closed(closed) = msg.body {
+            if closed.worktree_removed {
+                self.store.clear_worktree(&closed.key);
+            }
             self.set_message(closed.message);
             return;
         }
@@ -774,7 +828,7 @@ impl App {
         let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
             return;
         };
-        if s.entries.is_empty() && s.label.is_none() {
+        if !s.has_content() {
             return;
         }
         if let Err(e) = self.store.save(&s.key, &s.record(&self.cwd)) {
@@ -982,6 +1036,8 @@ impl App {
             Mode::Switcher => self.handle_switcher(key),
             Mode::Help => self.handle_help(key),
             Mode::Rename => self.handle_rename(key),
+            Mode::Task => self.handle_task(key),
+            Mode::History => self.handle_history(key),
             Mode::Search => self.handle_search(key),
             Mode::Usage => self.handle_usage(key),
         }
@@ -1253,6 +1309,8 @@ impl App {
                 | Mode::Switcher
                 | Mode::Help
                 | Mode::Rename
+                | Mode::Task
+                | Mode::History
                 | Mode::Usage
         ) || self.confirm.is_some()
             || self
@@ -2064,6 +2122,8 @@ impl App {
             KeyCode::Char('N') => self.open_picker(false),
             KeyCode::Char('d') => self.request_close(),
             KeyCode::Char('r') => self.open_rename(self.selected, Mode::Normal),
+            KeyCode::Char('T') => self.open_task(self.selected, Mode::Normal),
+            KeyCode::Char('h') => self.open_history(),
             KeyCode::Char('M') => self.open_models(),
             KeyCode::Char('e') => self.open_effort(),
             KeyCode::Char('o') => self.open_session_mode(),
@@ -2621,7 +2681,12 @@ impl App {
             self.finish_submit(outcome, id, agent, None);
             return;
         }
-        if self.slash_model(&text) || self.slash_effort(&text) || self.slash_mode(&text) {
+        if self.slash_model(&text)
+            || self.slash_effort(&text)
+            || self.slash_mode(&text)
+            || self.slash_task(&text)
+            || self.slash_history(&text)
+        {
             self.history_nav = None;
             self.input.clear();
             self.pastes.clear();
@@ -3129,6 +3194,38 @@ impl App {
         }
     }
 
+    /// Visual order of session indices in the switcher: grouped by task name
+    /// (in order of first appearance, followed by ungrouped sessions). When no
+    /// session has a task, this is simply `0..self.sessions.len()`.
+    pub fn switcher_order(&self) -> Vec<usize> {
+        let has_tasks = self.sessions.iter().any(|s| s.task.is_some());
+        if !has_tasks {
+            return (0..self.sessions.len()).collect();
+        }
+        let mut task_names: Vec<&str> = Vec::new();
+        for s in &self.sessions {
+            if let Some(t) = s.task.as_deref() {
+                if !task_names.contains(&t) {
+                    task_names.push(t);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(self.sessions.len());
+        for task in task_names {
+            for (i, s) in self.sessions.iter().enumerate() {
+                if s.task.as_deref() == Some(task) {
+                    order.push(i);
+                }
+            }
+        }
+        for (i, s) in self.sessions.iter().enumerate() {
+            if s.task.is_none() {
+                order.push(i);
+            }
+        }
+        order
+    }
+
     fn open_switcher(&mut self) {
         if self.sessions.is_empty() {
             return;
@@ -3138,12 +3235,14 @@ impl App {
                 s.refresh_worktree_state();
             }
         }
-        self.switcher_cursor = self.selected;
+        let order = self.switcher_order();
+        self.switcher_cursor = order.iter().position(|&i| i == self.selected).unwrap_or(0);
         self.mode = Mode::Switcher;
     }
 
     fn handle_switcher(&mut self, key: KeyEvent) {
-        let n = self.sessions.len();
+        let order = self.switcher_order();
+        let n = order.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') | KeyCode::Tab => {
                 self.mode = Mode::Normal
@@ -3154,11 +3253,27 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if n > 0 => {
                 self.switcher_cursor = (self.switcher_cursor + n - 1) % n
             }
-            KeyCode::Char('r') if n > 0 => self.open_rename(self.switcher_cursor, Mode::Switcher),
-            KeyCode::Enter => self.switch_to(self.switcher_cursor),
+            KeyCode::Char('r') if n > 0 => {
+                if let Some(&target) = order.get(self.switcher_cursor) {
+                    self.open_rename(target, Mode::Switcher);
+                }
+            }
+            KeyCode::Char('t') if n > 0 => {
+                if let Some(&target) = order.get(self.switcher_cursor) {
+                    self.open_task(target, Mode::Switcher);
+                }
+            }
+            KeyCode::Char('h') => self.open_history(),
+            KeyCode::Enter => {
+                if let Some(&target) = order.get(self.switcher_cursor) {
+                    self.switch_to(target);
+                }
+            }
             KeyCode::Char(c) => {
                 if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
-                    self.switch_to(i);
+                    if let Some(&target) = order.get(i) {
+                        self.switch_to(target);
+                    }
                 }
             }
             _ => {}
@@ -3237,7 +3352,7 @@ impl App {
         let mut remove_key = None;
         if let Some(s) = self.sessions.get_mut(self.rename_target) {
             s.label = label;
-            if !s.entries.is_empty() || s.label.is_some() {
+            if s.has_content() {
                 persist_id = Some(s.id);
             } else {
                 remove_key = Some(s.key.clone());
@@ -3250,6 +3365,312 @@ impl App {
             self.store.remove(&key);
         }
         self.mode = self.rename_return;
+    }
+
+    /// Handle `/task` and `/task <name>` locally; returns whether `text` was
+    /// that command. Passing `-` or `clear` clears the session's task.
+    fn slash_task(&mut self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("/task") else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let want = rest.trim();
+        if want.is_empty() {
+            self.open_task(self.selected, Mode::Normal);
+            return true;
+        }
+        let task = (!want.eq_ignore_ascii_case("clear") && want != "-").then(|| want.to_string());
+        self.set_session_task(self.selected, task.clone());
+        match task {
+            Some(name) => self.set_message(format!("task: {name}")),
+            None => self.set_message("task cleared"),
+        }
+        true
+    }
+
+    /// Handle `/history` (and alias `/resume`) locally.
+    fn slash_history(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed == "/history" || trimmed == "/resume" {
+            self.open_history();
+            return true;
+        }
+        false
+    }
+
+    /// Distinct existing task names across open sessions, in order of first appearance.
+    pub fn existing_tasks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in &self.sessions {
+            if let Some(t) = &s.task {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn open_task(&mut self, target: usize, return_mode: Mode) {
+        let Some(s) = self.sessions.get(target) else {
+            return;
+        };
+        self.task_target = target;
+        self.task_buf = s.task.clone().unwrap_or_default();
+        self.task_return = return_mode;
+        self.mode = Mode::Task;
+    }
+
+    fn handle_task(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = self.task_return,
+            KeyCode::Enter => self.apply_task(),
+            KeyCode::Tab => {
+                let tasks = self.existing_tasks();
+                if !tasks.is_empty() {
+                    let next = tasks
+                        .iter()
+                        .position(|t| t == self.task_buf.trim())
+                        .map_or(0, |i| (i + 1) % tasks.len());
+                    self.task_buf = tasks[next].clone();
+                }
+            }
+            KeyCode::Backspace => {
+                self.task_buf.pop();
+            }
+            KeyCode::Char('u') if ctrl => self.task_buf.clear(),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => self.task_buf.push(c),
+            _ => {}
+        }
+    }
+
+    fn apply_task(&mut self) {
+        let trimmed = self.task_buf.trim();
+        let task = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        let target = self.task_target;
+        self.set_session_task(target, task);
+        if self.task_return == Mode::Switcher {
+            let order = self.switcher_order();
+            self.switcher_cursor = order.iter().position(|&i| i == target).unwrap_or(0);
+        }
+        self.mode = self.task_return;
+    }
+
+    fn set_session_task(&mut self, target: usize, task: Option<String>) {
+        let mut persist_id = None;
+        let mut remove_key = None;
+        if let Some(s) = self.sessions.get_mut(target) {
+            s.task = task;
+            if s.has_content() {
+                persist_id = Some(s.id);
+            } else {
+                remove_key = Some(s.key.clone());
+            }
+        }
+        if let Some(id) = persist_id {
+            self.persist(id);
+        }
+        if let Some(key) = remove_key {
+            self.store.remove(&key);
+        }
+    }
+
+    fn open_history(&mut self) {
+        // Flush any unsaved open sessions with content so history reflects live state.
+        let ids: Vec<usize> = self.sessions.iter().map(|s| s.id).collect();
+        for id in ids {
+            self.persist(id);
+        }
+        self.reload_history(true);
+        self.mode = Mode::History;
+    }
+
+    fn reload_history(&mut self, reset_scope: bool) {
+        let open_keys: HashSet<&str> = self.sessions.iter().map(|s| s.key.as_str()).collect();
+        self.history_items = self
+            .store
+            .load_all()
+            .into_iter()
+            .map(|(key, record)| {
+                let is_open = open_keys.contains(key.as_str());
+                let preview = record_preview(&record.entries);
+                HistoryEntry {
+                    key,
+                    record,
+                    is_open,
+                    preview,
+                }
+            })
+            .collect();
+        if reset_scope {
+            self.history_query.clear();
+            let has_local = self
+                .history_items
+                .iter()
+                .any(|item| item.record.cwd == self.cwd);
+            self.history_all_dirs = !has_local && !self.history_items.is_empty();
+        }
+        self.refilter_history();
+    }
+
+    /// Number of saved records in the current directory vs. across all directories.
+    pub fn history_counts(&self) -> (usize, usize) {
+        let local = self
+            .history_items
+            .iter()
+            .filter(|item| item.record.cwd == self.cwd)
+            .count();
+        (local, self.history_items.len())
+    }
+
+    fn refilter_history(&mut self) {
+        let tokens: Vec<String> = self
+            .history_query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+        self.history_filtered = self
+            .history_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| self.history_all_dirs || item.record.cwd == self.cwd)
+            .filter(|(_, item)| history_matches(item, &tokens))
+            .map(|(i, _)| i)
+            .collect();
+        if self.history_filtered.is_empty() {
+            self.history_cursor = 0;
+        } else {
+            self.history_cursor = self.history_cursor.min(self.history_filtered.len() - 1);
+        }
+    }
+
+    fn handle_history(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.history_filtered.len();
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter => self.reopen_history_selected(),
+            KeyCode::Tab => {
+                self.history_all_dirs = !self.history_all_dirs;
+                self.refilter_history();
+            }
+            KeyCode::Down if n > 0 => {
+                self.history_cursor = (self.history_cursor + 1) % n;
+            }
+            KeyCode::Up if n > 0 => {
+                self.history_cursor = (self.history_cursor + n - 1) % n;
+            }
+            KeyCode::Char('j' | 'n') if ctrl && n > 0 => {
+                self.history_cursor = (self.history_cursor + 1) % n;
+            }
+            KeyCode::Char('k' | 'p') if ctrl && n > 0 => {
+                self.history_cursor = (self.history_cursor + n - 1) % n;
+            }
+            KeyCode::Delete => self.delete_history_selected(),
+            KeyCode::Char('x') if ctrl => self.delete_history_selected(),
+            KeyCode::Backspace => {
+                self.history_query.pop();
+                self.refilter_history();
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.history_query.clear();
+                self.refilter_history();
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                self.history_query.push(c);
+                self.refilter_history();
+            }
+            _ => {}
+        }
+    }
+
+    fn delete_history_selected(&mut self) {
+        let Some(&idx) = self.history_filtered.get(self.history_cursor) else {
+            return;
+        };
+        let Some(item) = self.history_items.get(idx) else {
+            return;
+        };
+        if item.is_open {
+            self.set_message("close the open session before deleting it from history");
+            return;
+        }
+        let key = item.key.clone();
+        self.store.remove(&key);
+        self.reload_history(false);
+        self.set_message("deleted saved session");
+    }
+
+    fn reopen_history_selected(&mut self) {
+        let Some(&idx) = self.history_filtered.get(self.history_cursor) else {
+            return;
+        };
+        let Some(item) = self.history_items.get(idx).cloned() else {
+            return;
+        };
+        if let Some(pos) = self.sessions.iter().position(|s| s.key == item.key) {
+            self.switch_to(pos);
+            self.set_message(format!(
+                "switched to {}",
+                self.sessions[pos].display_title()
+            ));
+            return;
+        }
+        let Some(spec) = agent::find(&item.record.agent) else {
+            self.set_message(format!("unknown agent `{}`", item.record.agent));
+            return;
+        };
+        let mut notices = Vec::new();
+        let origin_cwd = item.record.cwd.clone();
+        let worktree = match item.record.worktree.clone() {
+            Some(w) if w.path.is_dir() => Some(w),
+            Some(w) => {
+                let fallback_desc = if origin_cwd.is_dir() {
+                    origin_cwd.display().to_string()
+                } else {
+                    "the current directory".to_string()
+                };
+                notices.push(format!(
+                    "worktree {} is gone, running in {fallback_desc}",
+                    w.path.display()
+                ));
+                None
+            }
+            None => None,
+        };
+        if worktree.is_none() && !origin_cwd.is_dir() && origin_cwd != self.cwd {
+            notices.push(format!(
+                "directory {} is gone, running in the current directory",
+                origin_cwd.display()
+            ));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut s = Session::restored(
+            id,
+            item.key,
+            spec,
+            self.cwd.clone(),
+            worktree,
+            item.record,
+            self.ui_tx.clone(),
+        );
+        for note in notices {
+            s.entries.push(Entry::Notice(note));
+        }
+        let title = s.display_title();
+        self.sessions.push(s);
+        self.selected = self.sessions.len() - 1;
+        self.scroll = 0;
+        self.clear_search();
+        self.clear_completions();
+        self.sync_question_draft();
+        self.persist(id);
+        self.mode = Mode::Normal;
+        self.set_message(format!("reopened {title}"));
     }
     fn open_picker(&mut self, isolated: bool) {
         let agents = agent::KNOWN
@@ -3326,7 +3747,11 @@ impl App {
         let s = self.sessions.remove(self.selected);
         self.trace_overrides.retain(|(sid, _)| *sid != s.id);
         self.trace_toggles.borrow_mut().clear();
-        self.store.remove(&s.key);
+        if s.has_content() {
+            let _ = self.store.save(&s.key, &s.record_closed(&self.cwd));
+        } else {
+            self.store.remove(&s.key);
+        }
         self.selected = self
             .selected
             .saturating_sub(1)
@@ -3364,6 +3789,53 @@ impl App {
         }
         self.scroll = 0;
     }
+}
+
+/// Extract a concise single-line preview from a saved session's transcript:
+/// the first non-empty user prompt, falling back to the first agent reply.
+fn record_preview(entries: &[Entry]) -> String {
+    let first = entries
+        .iter()
+        .find_map(|e| match e {
+            Entry::User(t) if !t.trim().is_empty() => Some(t.as_str()),
+            _ => None,
+        })
+        .or_else(|| {
+            entries.iter().find_map(|e| match e {
+                Entry::Agent(t) if !t.trim().is_empty() => Some(t.as_str()),
+                _ => None,
+            })
+        })
+        .unwrap_or("");
+    first.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn history_matches(item: &HistoryEntry, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let rec = &item.record;
+    let agent_name = agent::find(&rec.agent).map_or(rec.agent.as_str(), |a| a.name);
+    let cwd = rec.cwd.to_string_lossy();
+    let branch = rec.worktree.as_ref().map_or("", |w| w.branch.as_str());
+    tokens.iter().all(|tok| {
+        rec.task
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains(tok))
+            || rec
+                .label
+                .as_deref()
+                .is_some_and(|l| l.to_lowercase().contains(tok))
+            || rec.agent.to_lowercase().contains(tok)
+            || agent_name.to_lowercase().contains(tok)
+            || cwd.to_lowercase().contains(tok)
+            || branch.to_lowercase().contains(tok)
+            || item.preview.to_lowercase().contains(tok)
+            || rec.entries.iter().any(|e| match e {
+                Entry::User(t) | Entry::Agent(t) => t.to_lowercase().contains(tok),
+                _ => false,
+            })
+    })
 }
 
 #[cfg(test)]
@@ -3573,6 +4045,7 @@ mod tests {
                 key: String::new(),
                 message: "done".into(),
                 kept_worktree: None,
+                worktree_removed: false,
             }),
         });
         assert_eq!(app.message(), Some("done"));
@@ -4460,6 +4933,9 @@ mod tests {
                     mode: None,
                     label: None,
                     session_id: None,
+                    task: None,
+                    closed: false,
+                    updated_at: None,
                 },
             )
             .unwrap();
@@ -5099,7 +5575,7 @@ mod tests {
                 .iter()
                 .map(|m| m.command.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["model", "effort", "mode"]
+            vec!["model", "effort", "mode", "task", "history"]
         );
 
         // Live `available_commands_update` refreshes the open popup and deduplicates `/model`.
@@ -5134,6 +5610,8 @@ mod tests {
                 ("model", true),
                 ("effort", true),
                 ("mode", true),
+                ("task", true),
+                ("history", true),
                 ("review", false),
                 ("web", false),
             ]
@@ -5454,6 +5932,9 @@ mod tests {
                     mode: None,
                     label: None,
                     session_id: None,
+                    task: None,
+                    closed: false,
+                    updated_at: None,
                 },
             )
             .unwrap();
@@ -5799,6 +6280,9 @@ mod tests {
                     mode: None,
                     label: Some("feature".into()),
                     session_id: Some("acp-10".into()),
+                    task: None,
+                    closed: false,
+                    updated_at: None,
                 },
             )
             .unwrap();
@@ -5845,5 +6329,171 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Entry::Notice(n) if n == "could not resume")));
         let _ = app.close_all();
+    }
+
+    #[test]
+    fn task_assignment_groups_switcher_persists_and_supports_slash_command() {
+        let (mut app, _) = app_with_session();
+        let (mut s1, _) = Session::detached(1, crate::agent::find("codex").unwrap());
+        s1.status = Status::Idle;
+        let (mut s2, _) = Session::detached(2, crate::agent::find("claude").unwrap());
+        s2.status = Status::Idle;
+        app.sessions.push(s1);
+        app.sessions.push(s2);
+
+        // Assign task "auth" to session 2 via leader + T.
+        app.selected = 2;
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('T')));
+        assert_eq!(app.mode, Mode::Task);
+        for c in "auth".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sessions[2].task.as_deref(), Some("auth"));
+
+        // Assign task "auth" to session 0 using Tab cycling in Mode::Task.
+        app.selected = 0;
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('T')));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.task_buf, "auth");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[0].task.as_deref(), Some("auth"));
+
+        // Switcher groups both "auth" sessions ahead of ungrouped session 1.
+        assert_eq!(app.switcher_order(), vec![0, 2, 1]);
+
+        // Opening switcher lands cursor on current session's visual index, and `2` picks session 2.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.mode, Mode::Switcher);
+        assert_eq!(app.switcher_cursor, 0);
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.selected, 2);
+
+        // `/task clear` clears the task via local slash command.
+        app.mode = Mode::Insert;
+        for c in "/task clear".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[2].task, None);
+    }
+
+    #[test]
+    fn history_browser_searches_scopes_reopens_closed_and_cross_dir_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo-a");
+        let other = dir.path().join("repo-b");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+
+        // Open a local session, add a turn, then close it -> archived (closed = true).
+        let (mut s, _) = Session::detached(0, crate::agent::find("claude").unwrap());
+        s.key = "100-claude".into();
+        s.status = Status::Idle;
+        s.label = Some("retry-fix".into());
+        s.task = Some("reliability".into());
+        s.acp_session_id = Some("acp-local".into());
+        s.entries.push(Entry::User("fix retry jitter".into()));
+        s.entries.push(Entry::Agent("done".into()));
+        app.sessions.push(s);
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.sessions.is_empty());
+        // `--resume` (`store.load`) skips closed records, while `load_all` retains them.
+        assert!(store.load(&cwd).is_empty());
+        assert_eq!(store.load_all().len(), 1);
+        assert!(store.load_all()[0].1.closed);
+
+        // Also seed a saved session from another directory.
+        store
+            .save(
+                "200-codex",
+                &crate::store::Record {
+                    agent: "codex".into(),
+                    cwd: other.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("migrate billing schema".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("billing-db".into()),
+                    session_id: Some("acp-other".into()),
+                    task: Some("billing".into()),
+                    closed: true,
+                    updated_at: Some(2_000),
+                },
+            )
+            .unwrap();
+
+        // With no open sessions, pressing `h` directly opens History filtered to this dir.
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.mode, Mode::History);
+        assert!(!app.history_all_dirs);
+        assert_eq!(app.history_filtered.len(), 1);
+        assert_eq!(app.history_items[app.history_filtered[0]].key, "100-claude");
+
+        // Tab switches to all dirs and shows both records.
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.history_all_dirs);
+        assert_eq!(app.history_filtered.len(), 2);
+
+        // Typing filters by task/prompt across directories.
+        for c in "billing".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.history_filtered.len(), 1);
+        assert_eq!(app.history_items[app.history_filtered[0]].key, "200-codex");
+
+        // Enter reopens the cross-directory record lazily while preserving origin_cwd & session_id.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.sessions[0].key, "200-codex");
+        assert_eq!(app.sessions[0].status, Status::Dormant);
+        assert_eq!(app.sessions[0].origin_cwd(), Some(other.as_path()));
+        assert_eq!(app.sessions[0].acp_session_id.as_deref(), Some("acp-other"));
+        assert_eq!(app.sessions[0].task.as_deref(), Some("billing"));
+        // Reopening clears `closed` on disk under its original directory.
+        assert_eq!(store.load(&other).len(), 1);
+
+        // Opening History again and pressing Enter on the already-open record switches without duplicating.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Tab)); // all dirs
+        let open_pos = app
+            .history_filtered
+            .iter()
+            .position(|&i| app.history_items[i].key == "200-codex")
+            .unwrap();
+        app.history_cursor = open_pos;
+        // Ctrl-x refuses to delete an open session.
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.message().is_some_and(|m| m.contains("close the open")));
+        assert_eq!(store.load_all().len(), 2);
+
+        // Selecting the closed local record and pressing Ctrl-x deletes it from disk.
+        let closed_pos = app
+            .history_filtered
+            .iter()
+            .position(|&i| app.history_items[i].key == "100-claude")
+            .unwrap();
+        app.history_cursor = closed_pos;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(store.load_all().len(), 1);
+        assert_eq!(store.load_all()[0].0, "200-codex");
+
+        // Pressing Enter on the open record switches to it instead of duplicating.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sessions.len(), 1);
     }
 }

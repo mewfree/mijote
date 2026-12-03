@@ -481,6 +481,9 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
                 body: session::UiMsg::Closed(closed),
                 ..
             }) => {
+                if closed.worktree_removed {
+                    store.clear_worktree(&closed.key);
+                }
                 if closed.kept_worktree.is_some() {
                     kept.push(closed);
                 } else {
@@ -728,6 +731,9 @@ mod tests {
             mode: None,
             label: None,
             session_id: None,
+            task: None,
+            closed: false,
+            updated_at: None,
         };
         store.save("1-claude", &rec).unwrap();
 

@@ -145,6 +145,14 @@ pub fn render(f: &mut Frame, app: &App) {
         render_rename(f, app);
         modal_open = true;
     }
+    if app.mode == Mode::Task {
+        render_task(f, app);
+        modal_open = true;
+    }
+    if app.mode == Mode::History {
+        render_history(f, app);
+        modal_open = true;
+    }
     if app.mode == Mode::Usage {
         render_usage(f, app);
         modal_open = true;
@@ -891,6 +899,12 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let mut left: Vec<Span<'static>> = vec![Span::raw("  ")];
+    if let Some(task) = &s.task {
+        left.push(Span::styled(
+            format!("[{task}] "),
+            Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+        ));
+    }
     match &s.label {
         Some(label) => {
             left.push(Span::styled(label.clone(), BOLD));
@@ -903,6 +917,12 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     if let Some(w) = &s.worktree {
         left.push(Span::styled(format!("  ⎇ {}", w.branch), DIM));
         left.extend(worktree_state_spans(s));
+    } else if let Some(origin) = s.origin_cwd().filter(|c| *c != app.cwd()) {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        left.push(Span::styled(
+            format!("  {}", format_cwd(origin, home.as_deref())),
+            DIM,
+        ));
     }
     if let Some(m) = s.model_name() {
         left.push(Span::styled(format!(" · {m}"), DIM));
@@ -1599,6 +1619,7 @@ fn render_welcome(f: &mut Frame, area: Rect) {
     let rows = [
         ("n", "new isolated session (git worktree)"),
         ("N", "new session in the current directory (i / Enter)"),
+        ("h", "browse & reopen saved sessions"),
         ("?", "key help"),
         ("q", "quit"),
     ];
@@ -2030,6 +2051,8 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
         Mode::Switcher => (" SESSIONS ", ASK),
         Mode::Help => (" HELP ", ASK),
         Mode::Rename => (" RENAME ", ASK),
+        Mode::Task => (" TASK ", ASK),
+        Mode::History => (" HISTORY ", ASK),
         Mode::Search => (" SEARCH ", WARN),
         Mode::Usage => (" USAGE ", ASK),
     };
@@ -2176,8 +2199,10 @@ fn render_leader_popup(f: &mut Frame, app: &App, status: Rect) {
         ("n", "new worktree"),
         ("N", "new here"),
         ("s", "sessions"),
+        ("h", "history"),
         ("j/k", "next / prev"),
         ("r", "rename"),
+        ("T", "task"),
         ("d", "close"),
     ];
     let agent_items: &[(&str, &str)] = &[
@@ -2354,14 +2379,17 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 /// Rounded modal frame with a coloured border and a hint line on the bottom edge.
-fn modal(title: &'static str, color: Color, hint: Line<'static>) -> Block<'static> {
+fn modal(title: impl Into<String>, color: Color, hint: Line<'static>) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(color))
         .title(Line::from(vec![
             Span::raw(" "),
-            Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                title.into(),
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
         ]))
         .title_bottom(hint.right_aligned())
@@ -2441,143 +2469,190 @@ fn render_picker(f: &mut Frame, app: &App) {
 }
 
 fn render_switcher(f: &mut Frame, app: &App) {
-    let rows = app.sessions.len() as u16;
-    let area = centered(f.area(), 74, rows + 4);
+    let order = app.switcher_order();
+    let grouped = app.sessions.iter().any(|s| s.task.is_some());
+    // Count group header rows so the modal height fits all sessions cleanly.
+    let mut header_count = 0usize;
+    if grouped {
+        let mut last_group: Option<Option<&str>> = None;
+        for &si in &order {
+            let g = app.sessions[si].task.as_deref();
+            if last_group != Some(g) {
+                header_count += 1;
+                last_group = Some(g);
+            }
+        }
+    }
+    let rows = (order.len() + header_count) as u16;
+    let area = centered(f.area(), 78, rows + 4);
     // 2 borders + 4 horizontal padding + 2 highlight symbol ("▌ ").
     let inner_w = area.width.saturating_sub(8) as usize;
-    let items: Vec<ListItem> = app
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let (g, c) = status_glyph(s.status);
-            let (glyph, glyph_style) = if matches!(
-                s.status,
-                Status::AwaitingPermission | Status::AwaitingQuestion
-            ) {
-                ("◆", Style::new().fg(ASK).add_modifier(Modifier::BOLD))
-            } else if s.attention {
-                ("★", Style::new().fg(OK).add_modifier(Modifier::BOLD))
-            } else if s.status == Status::Running {
-                (spinner(s), Style::new().fg(c))
-            } else {
-                (g, Style::new().fg(c))
-            };
-
-            let wt_spans = worktree_state_spans(s);
-            let wt_w: usize = wt_spans.iter().map(|sp| sp.content.chars().count()).sum();
-
-            let ctx_badge: Option<(String, Style)> = s.usage.context_pct().map(|pct| {
-                let used = s.usage.context_used.unwrap_or(0);
-                let size = s.usage.context_size.unwrap_or(1);
-                let label = format!("ctx {}", format_pct(used, size));
-                let style = if pct >= 80.0 {
-                    Style::new().fg(ERR).add_modifier(Modifier::BOLD)
-                } else if pct >= 60.0 {
-                    Style::new().fg(WARN)
-                } else {
-                    DIM
+    let mut items: Vec<ListItem> = Vec::with_capacity(order.len() + header_count);
+    let mut selected_row = 0usize;
+    let mut last_group: Option<Option<&str>> = None;
+    for (vis_idx, &si) in order.iter().enumerate() {
+        let s = &app.sessions[si];
+        if grouped {
+            let g = s.task.as_deref();
+            if last_group != Some(g) {
+                let heading = match g {
+                    Some(name) => Line::from(vec![
+                        Span::styled("▾ ", Style::new().fg(ASK)),
+                        Span::styled(
+                            name.to_string(),
+                            Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    None => Line::styled("▾ ungrouped", DIM),
                 };
-                (label, style)
-            });
-            let ctx_w = ctx_badge.as_ref().map_or(0, |(t, _)| 2 + t.chars().count());
+                items.push(ListItem::new(heading));
+                last_group = Some(g);
+            }
+        }
+        if vis_idx == app.switcher_cursor {
+            selected_row = items.len();
+        }
+        let (g, c) = status_glyph(s.status);
+        let (glyph, glyph_style) = if matches!(
+            s.status,
+            Status::AwaitingPermission | Status::AwaitingQuestion
+        ) {
+            ("◆", Style::new().fg(ASK).add_modifier(Modifier::BOLD))
+        } else if s.attention {
+            ("★", Style::new().fg(OK).add_modifier(Modifier::BOLD))
+        } else if s.status == Status::Running {
+            (spinner(s), Style::new().fg(c))
+        } else {
+            (g, Style::new().fg(c))
+        };
 
-            let trailing: Option<(String, Style)> = if s.status == Status::AwaitingPermission {
-                Some((
-                    "◆ needs permission".into(),
-                    Style::new().fg(ASK).add_modifier(Modifier::BOLD),
-                ))
-            } else if s.status == Status::AwaitingQuestion {
-                Some((
-                    "◆ needs answer".into(),
-                    Style::new().fg(ASK).add_modifier(Modifier::BOLD),
-                ))
-            } else if s.attention {
-                Some((
-                    "★ done".into(),
-                    Style::new().fg(OK).add_modifier(Modifier::BOLD),
-                ))
-            } else if s.status != Status::Idle {
-                let mut label = status_label(s).0;
-                if !s.queue.is_empty() {
-                    label.push_str(&format!(" · {} queued", s.queue.len()));
-                }
-                Some((label, Style::new().fg(c)))
-            } else if !s.queue.is_empty() {
-                Some((format!("{} queued", s.queue.len()), Style::new().fg(WARN)))
+        let wt_spans = worktree_state_spans(s);
+        let wt_w: usize = wt_spans.iter().map(|sp| sp.content.chars().count()).sum();
+
+        let ctx_badge: Option<(String, Style)> = s.usage.context_pct().map(|pct| {
+            let used = s.usage.context_used.unwrap_or(0);
+            let size = s.usage.context_size.unwrap_or(1);
+            let label = format!("ctx {}", format_pct(used, size));
+            let style = if pct >= 80.0 {
+                Style::new().fg(ERR).add_modifier(Modifier::BOLD)
+            } else if pct >= 60.0 {
+                Style::new().fg(WARN)
             } else {
-                None
+                DIM
             };
-            let trailing_w = trailing.as_ref().map_or(0, |(t, _)| 2 + t.chars().count());
+            (label, style)
+        });
+        let ctx_w = ctx_badge.as_ref().map_or(0, |(t, _)| 2 + t.chars().count());
 
-            let idx_str = format!("{} ", i + 1);
-            let avail =
-                inner_w.saturating_sub(idx_str.chars().count() + 2 + wt_w + ctx_w + trailing_w);
+        let trailing: Option<(String, Style)> = if s.status == Status::AwaitingPermission {
+            Some((
+                "◆ needs permission".into(),
+                Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+            ))
+        } else if s.status == Status::AwaitingQuestion {
+            Some((
+                "◆ needs answer".into(),
+                Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+            ))
+        } else if s.attention {
+            Some((
+                "★ done".into(),
+                Style::new().fg(OK).add_modifier(Modifier::BOLD),
+            ))
+        } else if s.status != Status::Idle {
+            let mut label = status_label(s).0;
+            if !s.queue.is_empty() {
+                label.push_str(&format!(" · {} queued", s.queue.len()));
+            }
+            Some((label, Style::new().fg(c)))
+        } else if !s.queue.is_empty() {
+            Some((format!("{} queued", s.queue.len()), Style::new().fg(WARN)))
+        } else {
+            None
+        };
+        let trailing_w = trailing.as_ref().map_or(0, |(t, _)| 2 + t.chars().count());
 
-            let title = s.display_title();
-            let place = match &s.worktree {
-                Some(wt) => format!("⎇ {}", wt.branch),
+        let indent = if grouped { "  " } else { "" };
+        let idx_str = format!("{indent}{} ", vis_idx + 1);
+        let avail = inner_w.saturating_sub(idx_str.chars().count() + 2 + wt_w + ctx_w + trailing_w);
+
+        let title = s.display_title();
+        let place = match &s.worktree {
+            Some(wt) => format!("⎇ {}", wt.branch),
+            None => match s.origin_cwd().filter(|c| *c != app.cwd()) {
+                Some(origin) => {
+                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                    format_cwd(origin, home.as_deref())
+                }
                 None => "current directory".to_string(),
-            };
-            let title_w = title.chars().count();
-            let place_w = place.chars().count();
-            let (title_room, place_room) = if title_w + 2 + place_w <= avail {
-                (title_w, place_w)
-            } else {
-                let tr = avail
-                    .saturating_sub(place_w.min(avail / 2) + 2)
-                    .max(8)
-                    .min(avail);
-                let shown_t = title_w.min(tr);
-                let pr = avail.saturating_sub(shown_t + 2);
-                (tr, pr)
-            };
+            },
+        };
+        let title_w = title.chars().count();
+        let place_w = place.chars().count();
+        let (title_room, place_room) = if title_w + 2 + place_w <= avail {
+            (title_w, place_w)
+        } else {
+            let tr = avail
+                .saturating_sub(place_w.min(avail / 2) + 2)
+                .max(8)
+                .min(avail);
+            let shown_t = title_w.min(tr);
+            let pr = avail.saturating_sub(shown_t + 2);
+            (tr, pr)
+        };
 
-            let mut spans = vec![
-                Span::styled(idx_str, DIM),
-                Span::styled(format!("{glyph} "), glyph_style),
-            ];
-            if title_w <= title_room {
-                match &s.label {
-                    Some(lbl) => {
-                        spans.push(Span::raw(lbl.clone()));
-                        spans.push(Span::styled(format!(" · {}", s.spec.name), DIM));
-                    }
-                    None => spans.push(Span::raw(s.spec.name)),
+        let mut spans = vec![
+            Span::styled(idx_str, DIM),
+            Span::styled(format!("{glyph} "), glyph_style),
+        ];
+        if title_w <= title_room {
+            match &s.label {
+                Some(lbl) => {
+                    spans.push(Span::raw(lbl.clone()));
+                    spans.push(Span::styled(format!(" · {}", s.spec.name), DIM));
                 }
+                None => spans.push(Span::raw(s.spec.name)),
+            }
+        } else {
+            spans.push(Span::raw(fit(&title, title_room)));
+        }
+        if place_room >= 3 {
+            let place_style = if s.label.is_none() && s.worktree.is_some() {
+                Style::new().fg(CODE_FG)
             } else {
-                spans.push(Span::raw(fit(&title, title_room)));
-            }
-            if place_room >= 3 {
-                let place_style = if s.label.is_none() && s.worktree.is_some() {
-                    Style::new().fg(CODE_FG)
-                } else {
-                    DIM
-                };
-                spans.push(Span::styled(
-                    format!("  {}", fit(&place, place_room)),
-                    place_style,
-                ));
-            }
-            spans.extend(wt_spans);
-            if let Some((text, style)) = ctx_badge {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(text, style));
-            }
-            if let Some((text, style)) = trailing {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(text, style));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
+                DIM
+            };
+            spans.push(Span::styled(
+                format!("  {}", fit(&place, place_room)),
+                place_style,
+            ));
+        }
+        spans.extend(wt_spans);
+        if let Some((text, style)) = ctx_badge {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(text, style));
+        }
+        if let Some((text, style)) = trailing {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(text, style));
+        }
+        items.push(ListItem::new(Line::from(spans)));
+    }
     let mut state = ListState::default();
-    state.select(Some(app.switcher_cursor));
+    if !order.is_empty() {
+        state.select(Some(selected_row));
+    }
     let list = List::new(items)
         .block(modal(
             "sessions",
             ACCENT,
-            hint_line(&[("Enter", "switch"), ("r", "rename"), ("Esc", "close")]),
+            hint_line(&[
+                ("Enter", "switch"),
+                ("r", "rename"),
+                ("t", "task"),
+                ("h", "history"),
+                ("Esc", "close"),
+            ]),
         ))
         .highlight_symbol("▌ ")
         .highlight_style(BOLD.fg(ACCENT).bg(SELECTED_BG));
@@ -2618,6 +2693,274 @@ fn render_rename(f: &mut Frame, app: &App) {
         f.set_cursor_position(pos);
         app.cursor_pos.set(Some(pos));
     }
+}
+
+fn render_task(f: &mut Frame, app: &App) {
+    let existing = app.existing_tasks();
+    let height = if existing.is_empty() { 5 } else { 7 };
+    let area = centered(f.area(), 56, height);
+    let hints: &[(&str, &str)] = if existing.is_empty() {
+        &[("Enter", "save"), ("Esc", "cancel")]
+    } else {
+        &[("Enter", "save"), ("Tab", "cycle"), ("Esc", "cancel")]
+    };
+    let block = modal("assign task", ASK, hint_line(hints));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    let room = (inner.width as usize).saturating_sub(3).max(1);
+    let len = app.task_buf.chars().count();
+    let off = (len + 1).saturating_sub(room);
+    let visible: String = app.task_buf.chars().skip(off).collect();
+    let mut lines = vec![if app.task_buf.is_empty() {
+        Line::from(vec![
+            Span::styled("› ", Style::new().fg(ASK)),
+            Span::styled("task name (empty clears)", DIM),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("› ", Style::new().fg(ASK)),
+            Span::raw(visible),
+        ])
+    }];
+    if !existing.is_empty() {
+        lines.push(Line::from(""));
+        let mut pills = vec![Span::styled("existing: ", DIM)];
+        for (i, t) in existing.iter().enumerate() {
+            if i > 0 {
+                pills.push(Span::styled(" · ", DIM));
+            }
+            let style = if t == app.task_buf.trim() {
+                Style::new().fg(ASK).add_modifier(Modifier::BOLD)
+            } else {
+                DIM
+            };
+            pills.push(Span::styled(t.clone(), style));
+        }
+        lines.push(Line::from(pills));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    let x = inner.x + 2 + (len - off) as u16;
+    if x < inner.right() && inner.height > 0 {
+        let pos = (x, inner.y);
+        f.set_cursor_position(pos);
+        app.cursor_pos.set(Some(pos));
+    }
+}
+
+/// Truncate a path from the left so the trailing directory name stays visible.
+fn fit_path(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    if width <= 1 {
+        return "…".to_string();
+    }
+    let start = chars.len() - (width - 1);
+    let mut out = String::with_capacity(width);
+    out.push('…');
+    out.extend(&chars[start..]);
+    out
+}
+
+fn format_age(updated_ms: u128, now_ms: u128) -> String {
+    if updated_ms == 0 || now_ms < updated_ms {
+        return String::new();
+    }
+    let secs = (now_ms - updated_ms) / 1000;
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn render_history(f: &mut Frame, app: &App) {
+    let (local_count, total_count) = app.history_counts();
+    let title = if app.history_all_dirs {
+        format!("history · all dirs ({total_count})")
+    } else {
+        format!("history · this dir ({local_count}/{total_count})")
+    };
+    let scope_hint = if app.history_all_dirs {
+        "this dir"
+    } else {
+        "all dirs"
+    };
+    let desired_h = (app.history_filtered.len().clamp(3, 14) + 6) as u16;
+    let area = centered(f.area(), 92, desired_h);
+    let block = modal(
+        title,
+        ACCENT,
+        hint_line(&[
+            ("Enter", "open"),
+            ("Tab", scope_hint),
+            ("^X", "delete"),
+            ("Esc", "close"),
+        ]),
+    );
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    if inner.height < 2 || inner.width < 10 {
+        return;
+    }
+
+    let search_area = Rect { height: 1, ..inner };
+    let list_area = Rect {
+        y: inner.y + 2,
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+
+    let room = (search_area.width as usize).saturating_sub(3).max(1);
+    let qlen = app.history_query.chars().count();
+    let off = (qlen + 1).saturating_sub(room);
+    let visible_q: String = app.history_query.chars().skip(off).collect();
+    let search_line = if app.history_query.is_empty() {
+        Line::from(vec![
+            Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("search by task, label, agent, dir, or prompt…", DIM),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw(visible_q),
+        ])
+    };
+    f.render_widget(Paragraph::new(search_line), search_area);
+    let cx = search_area.x + 2 + (qlen - off) as u16;
+    if cx < search_area.right() {
+        let pos = (cx, search_area.y);
+        f.set_cursor_position(pos);
+        app.cursor_pos.set(Some(pos));
+    }
+
+    if list_area.height == 0 {
+        return;
+    }
+    if app.history_filtered.is_empty() {
+        let empty_msg = if app.history_items.is_empty() {
+            "no saved sessions yet"
+        } else if !app.history_all_dirs && total_count > 0 && app.history_query.is_empty() {
+            "no saved sessions for this directory (press Tab for all dirs)"
+        } else {
+            "no matching sessions"
+        };
+        f.render_widget(Paragraph::new(Line::styled(empty_msg, DIM)), list_area);
+        return;
+    }
+
+    let now_ms = u128::from(crate::store::now_millis());
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // Reserve 2 cells for highlight symbol ("▌ ").
+    let row_w = list_area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = app
+        .history_filtered
+        .iter()
+        .filter_map(|&idx| app.history_items.get(idx))
+        .map(|item| {
+            let rec = &item.record;
+            let (glyph, glyph_style) = if item.is_open {
+                ("●", Style::new().fg(OK))
+            } else if rec.session_id.is_some() {
+                ("↺", Style::new().fg(ACCENT))
+            } else {
+                ("○", DIM)
+            };
+            let agent_name = crate::agent::find(&rec.agent).map_or(rec.agent.as_str(), |a| a.name);
+            let title = match &rec.label {
+                Some(lbl) => format!("{lbl} · {agent_name}"),
+                None => agent_name.to_string(),
+            };
+            let task_tag = rec.task.as_deref().map(|t| format!("[{t}] "));
+            let age = format_age(rec.effective_updated_at(&item.key), now_ms);
+            let status_tag = if item.is_open {
+                "open".to_string()
+            } else if rec.closed {
+                if age.is_empty() {
+                    "closed".to_string()
+                } else {
+                    format!("closed · {age}")
+                }
+            } else {
+                age
+            };
+            let dir_tag = if app.history_all_dirs || rec.cwd != app.cwd() {
+                Some(format_cwd(&rec.cwd, home.as_deref()))
+            } else {
+                rec.worktree.as_ref().map(|w| format!("⎇ {}", w.branch))
+            };
+
+            let mut right_parts: Vec<(String, Style)> = Vec::new();
+            if let Some(d) = dir_tag {
+                let shown = if d.starts_with('⎇') {
+                    fit(&d, 24)
+                } else {
+                    fit_path(&d, 24)
+                };
+                right_parts.push((shown, DIM));
+            }
+            if !status_tag.is_empty() {
+                let style = if item.is_open {
+                    Style::new().fg(OK)
+                } else {
+                    DIM
+                };
+                right_parts.push((status_tag, style));
+            }
+            let right_w: usize = right_parts.iter().map(|(t, _)| 2 + t.chars().count()).sum();
+
+            let mut used = 2usize; // glyph + space
+            let mut spans = vec![Span::styled(format!("{glyph} "), glyph_style)];
+            if let Some(tag) = task_tag {
+                let tag_fit = fit(&tag, 18);
+                used += tag_fit.chars().count();
+                spans.push(Span::styled(
+                    tag_fit,
+                    Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                ));
+            }
+            let left_budget = row_w.saturating_sub(used + right_w);
+            let title_w = title.chars().count();
+            if item.preview.is_empty() || left_budget <= title_w + 6 {
+                let shown = fit(&title, left_budget.max(8));
+                spans.push(Span::raw(shown));
+            } else {
+                match &rec.label {
+                    Some(lbl) => {
+                        spans.push(Span::raw(lbl.clone()));
+                        spans.push(Span::styled(format!(" · {agent_name}"), DIM));
+                    }
+                    None => spans.push(Span::raw(agent_name.to_string())),
+                }
+                let prev_budget = left_budget.saturating_sub(title_w + 2);
+                if prev_budget >= 4 {
+                    spans.push(Span::styled(
+                        format!("  {}", fit(&item.preview, prev_budget)),
+                        DIM,
+                    ));
+                }
+            }
+            for (text, style) in right_parts {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(text, style));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(app.history_cursor));
+    let list = List::new(items)
+        .highlight_symbol("▌ ")
+        .highlight_style(BOLD.fg(ACCENT).bg(SELECTED_BG));
+    f.render_stateful_widget(list, list_area, &mut state);
 }
 
 fn render_models(f: &mut Frame, app: &App) {
@@ -2800,7 +3143,8 @@ fn render_help(f: &mut Frame) {
         Line::from(""),
         heading("commands (Space in normal · C-a anywhere)"),
         pair("n", "new worktree", "N", "new here"),
-        pair("s / Tab", "switcher", "j / k", "next / prev"),
+        pair("s / Tab", "switcher", "h", "history (/history)"),
+        pair("j / k", "next / prev", "T", "task (/task)"),
         pair("d", "close session", "r", "rename session"),
         pair("M", "model (/model)", "e", "effort (/effort)"),
         pair("o", "mode (/mode)", "u", "usage & context"),
@@ -5382,11 +5726,13 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let screen = dump(&term);
-        assert!(screen.contains("/ commands (5)"), "{screen}");
+        assert!(screen.contains("/ commands (7)"), "{screen}");
         assert!(screen.contains("/model"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
         assert!(screen.contains("/effort"), "{screen}");
         assert!(screen.contains("/mode"), "{screen}");
+        assert!(screen.contains("/task"), "{screen}");
+        assert!(screen.contains("/history"), "{screen}");
         assert!(screen.contains("/compact"), "{screen}");
         assert!(screen.contains("Compact conversation history"), "{screen}");
         assert!(screen.contains("/web"), "{screen}");
@@ -6064,5 +6410,118 @@ mod tests {
         let screen2 = dump(&term);
         assert!(screen2.contains("start a fresh agent"), "{screen2}");
         assert!(screen2.contains("start & send"), "{screen2}");
+    }
+
+    #[test]
+    fn render_shows_task_groups_in_header_switcher_task_modal_and_history_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        let other = dir.path().join("other-proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let store = crate::store::Store::new(dir.path().join("sessions"));
+        store
+            .save(
+                "10-claude",
+                &crate::store::Record {
+                    agent: "claude".into(),
+                    cwd: cwd.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("investigate timeout".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("timeout".into()),
+                    session_id: Some("acp-1".into()),
+                    task: Some("auth".into()),
+                    closed: true,
+                    updated_at: Some(crate::store::now_millis()),
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                "20-codex",
+                &crate::store::Record {
+                    agent: "codex".into(),
+                    cwd: other.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("add stripe webhook".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: None,
+                    session_id: None,
+                    task: Some("billing".into()),
+                    closed: true,
+                    updated_at: Some(crate::store::now_millis()),
+                },
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd, dir.path().join("wt"), store, tx);
+        let (mut s0, _) = Session::detached(0, find("claude").unwrap());
+        s0.status = Status::Idle;
+        s0.task = Some("auth".into());
+        s0.label = Some("oauth".into());
+        let (mut s1, _) = Session::detached(1, find("codex").unwrap());
+        s1.status = Status::Idle;
+        app.sessions.push(s0);
+        app.sessions.push(s1);
+
+        let mut term = Terminal::new(TestBackend::new(96, 24)).unwrap();
+
+        // Header shows [task] badge.
+        term.draw(|f| render(f, &app)).unwrap();
+        let hdr = dump(&term);
+        assert!(hdr.contains("[auth]"), "{hdr}");
+
+        // Switcher groups sessions under task headings.
+        app.mode = Mode::Switcher;
+        term.draw(|f| render(f, &app)).unwrap();
+        let sw = dump(&term);
+        assert!(sw.contains("▾ auth"), "{sw}");
+        assert!(sw.contains("▾ ungrouped"), "{sw}");
+        assert!(sw.contains("t task"), "{sw}");
+        assert!(sw.contains("h history"), "{sw}");
+
+        // Task assignment modal renders existing task suggestions.
+        app.mode = Mode::Task;
+        app.task_buf = "auth".into();
+        term.draw(|f| render(f, &app)).unwrap();
+        let task_screen = dump(&term);
+        assert!(task_screen.contains("assign task"), "{task_screen}");
+        assert!(task_screen.contains("existing: auth"), "{task_screen}");
+
+        // History browser renders saved records, search input, resumable icon, and scope toggle.
+        app.mode = Mode::Normal;
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('h'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        term.draw(|f| render(f, &app)).unwrap();
+        let hist_local = dump(&term);
+        assert!(hist_local.contains("history · this dir"), "{hist_local}");
+        assert!(hist_local.contains("[auth]"), "{hist_local}");
+        assert!(hist_local.contains("investigate timeout"), "{hist_local}");
+        assert!(hist_local.contains("↺"), "{hist_local}");
+        assert!(hist_local.contains("closed"), "{hist_local}");
+
+        // Tab toggles to all dirs and shows the cross-directory record.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        term.draw(|f| render(f, &app)).unwrap();
+        let hist_all = dump(&term);
+        assert!(hist_all.contains("history · all dirs"), "{hist_all}");
+        assert!(hist_all.contains("[billing]"), "{hist_all}");
+        assert!(hist_all.contains("add stripe webhook"), "{hist_all}");
+        assert!(hist_all.contains("other-proj"), "{hist_all}");
     }
 }

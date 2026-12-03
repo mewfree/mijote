@@ -39,6 +39,37 @@ pub struct Record {
     /// context via `session/resume` or `session/load` when supported.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Optional task name grouping related sessions together.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Whether the user explicitly closed this session (archived for the
+    /// history browser, skipped by `--resume`).
+    #[serde(default)]
+    pub closed: bool,
+    /// Last-saved unix timestamp in milliseconds (used to sort history).
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
+impl Record {
+    /// Sort timestamp in milliseconds: `updated_at` when recorded, falling
+    /// back to the leading `<unix millis>` prefix of `key`.
+    pub fn effective_updated_at(&self, key: &str) -> u128 {
+        self.updated_at
+            .map(u128::from)
+            .or_else(|| {
+                key.split_once('-')
+                    .and_then(|(n, _)| n.parse::<u128>().ok())
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Current unix timestamp in milliseconds.
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Maximum number of submitted prompts kept in persistent history.
@@ -249,8 +280,8 @@ impl Store {
         entries
     }
 
-    /// Records saved for `cwd`, oldest first. Unreadable or corrupt files are
-    /// skipped rather than blocking startup.
+    /// Active (non-closed) records saved for `cwd`, oldest first. Unreadable
+    /// or corrupt files are skipped rather than blocking startup.
     pub fn load(&self, cwd: &Path) -> Vec<(String, Record)> {
         let Ok(dir) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -264,10 +295,36 @@ impl Store {
                 }
                 let key = path.file_stem()?.to_string_lossy().into_owned();
                 let record: Record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-                (record.cwd == cwd).then_some((key, record))
+                (!record.closed && record.cwd == cwd).then_some((key, record))
             })
             .collect();
         out.sort_by(|a, b| key_order(&a.0).cmp(&key_order(&b.0)));
+        out
+    }
+
+    /// All valid session records across every directory (both open and closed),
+    /// sorted newest first by last-updated timestamp.
+    pub fn load_all(&self) -> Vec<(String, Record)> {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Record)> = dir
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "json" {
+                    return None;
+                }
+                let key = path.file_stem()?.to_string_lossy().into_owned();
+                let record: Record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+                Some((key, record))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let ta = a.1.effective_updated_at(&a.0);
+            let tb = b.1.effective_updated_at(&b.0);
+            tb.cmp(&ta).then_with(|| b.0.cmp(&a.0))
+        });
         out
     }
 }
@@ -287,6 +344,9 @@ mod tests {
             mode: None,
             label: None,
             session_id: None,
+            task: None,
+            closed: false,
+            updated_at: None,
         }
     }
 
@@ -496,6 +556,9 @@ mod tests {
             mode: None,
             label: Some("feat".into()),
             session_id: Some("acp-123".into()),
+            task: None,
+            closed: false,
+            updated_at: None,
         };
         store.save("100-claude", &rec).unwrap();
         store.clear_worktree("100-claude");
@@ -508,5 +571,42 @@ mod tests {
         assert_eq!(loaded[0].1.label.as_deref(), Some("feat"));
         assert_eq!(loaded[0].1.session_id.as_deref(), Some("acp-123"));
         assert_eq!(loaded[0].1.entries.len(), 1);
+    }
+
+    #[test]
+    fn load_excludes_closed_while_load_all_returns_newest_first_across_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+
+        let mut active = record("/repo-a");
+        active.task = Some("auth".into());
+        active.updated_at = Some(1_000);
+        store.save("1000-claude", &active).unwrap();
+
+        let mut closed = record("/repo-a");
+        closed.closed = true;
+        closed.label = Some("archived".into());
+        closed.updated_at = Some(3_000);
+        store.save("500-claude", &closed).unwrap();
+
+        let mut other = record("/repo-b");
+        other.task = Some("billing".into());
+        other.updated_at = Some(2_000);
+        store.save("2000-codex", &other).unwrap();
+
+        // `load` only returns open records for the requested directory.
+        let local = store.load(Path::new("/repo-a"));
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].0, "1000-claude");
+        assert_eq!(local[0].1.task.as_deref(), Some("auth"));
+
+        // `load_all` returns every record across directories, newest first by `updated_at`.
+        let all = store.load_all();
+        assert_eq!(
+            all.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["500-claude", "2000-codex", "1000-claude"]
+        );
+        assert!(all[0].1.closed);
+        assert_eq!(all[1].1.cwd, PathBuf::from("/repo-b"));
     }
 }

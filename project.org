@@ -43,9 +43,6 @@ Warn when the main checkout has uncommitted changes, and optionally carry them i
 ** TODO Worktrees: crash cleanup and hung agents
 Add =mijote cleanup= (=git worktree prune= + orphaned =mijote/*= branch cleanup) for post-crash leftovers, plus a timeout/force-kill path when closing a hung agent thread.
 
-** TODO Session model: tasks and history browser
-Group multiple sessions under a task, and add a modal to browse, search, and reopen closed sessions or records from other directories.
-
 ** TODO Session fork and agent handoff
 Fork an active session/worktree to explore an alternative approach, or hand off an existing worktree to a different agent (carrying a summary/transcript excerpt) — also useful as a =/handoff= escape hatch when context fills up.
 
@@ -110,6 +107,9 @@ Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopen, f
 
 ** DONE ACP: resume agent context and lazy restore
 Persisted ACP =session_id= in =store::Record=, capability-negotiated =session/resume= (preferred, no replay) and =session/load= with fallback to =session/new=, lazy =Status::Dormant= restore that spawns workers on first prompt/wake, and in-place reconnect on failed sessions.
+
+** DONE Session model: tasks and history browser
+Task grouping on sessions (=leader + T=, =/task=, switcher =t=, grouped switcher headers, =[task]= header badge), archiving closed sessions (=closed= + =updated_at= in =store::Record=), and searchable history modal (=leader + h=, =/history=, =Tab= this-dir/all-dirs scope, =Enter= lazy reopen/switch, =Ctrl-x=/=Del= delete).
 
 ** DONE Git worktrees
 Optional per-session worktrees (=leader + n=, branch =mijote/<agent>-<n>= under =$MIJOTE_HOME/worktrees/<repo>/=) or current directory (=leader + N=), live dirty (=*=) / ahead (=+N=) indicators, auto-removal of untouched worktrees, and interactive =[y/N]= delete prompt on exit for kept worktrees.

@@ -12,10 +12,10 @@ existing subscriptions, logins and quotas keep working untouched.
 
 * status
 
-Early but usable: the TUI, ACP transport, session persistence, model
-selection and per-session worktrees work. Still open: ACP authentication,
-resuming agent context, and a review/merge flow for session branches. See
-=project.org= for the plan.
+Early but usable: the TUI, ACP transport, session persistence with live
+context resume, task grouping, history browser, model selection and
+per-session worktrees work. Still open: ACP authentication and a
+review/merge flow for session branches. See =project.org= for the plan.
 
 * usage
 
@@ -50,8 +50,10 @@ App commands sit behind a leader, =Space= in normal mode or =Ctrl-a= anywhere
 |-------------+---------------------------------------------------|
 | =n=         | new session in its own worktree                   |
 | =N=         | new session in the current directory and branch   |
-| =d=         | close session                                     |
-| =s= / =Tab= | floating session switcher (=j/k=, =1-9=, =Enter=) |
+| =d=         | close session (archived to history)               |
+| =s= / =Tab= | floating session switcher (=j/k=, =1-9=, =r=, =t=, =h=) |
+| =h=         | session history browser (=/history=, =Tab= scope) |
+| =T=         | assign or clear session task group (=/task=)      |
 | =j= / =k=   | next / previous session                           |
 | =g= / =G=   | top / bottom of transcript (also =Home= / =End=)  |
 | =M=         | model picker (also =/model= in the prompt)        |
@@ -67,9 +69,11 @@ App commands sit behind a leader, =Space= in normal mode or =Ctrl-a= anywhere
 immediately from any mode. Permission requests pop up as a modal: =1-9= choose,
 =Esc= rejects. Scroll with the wheel, PgUp/PgDn or leader + arrows; drag with
 the mouse to select transcript text, which is copied to the clipboard on
-release. Sessions are saved under =~/.local/share/mijote/sessions= and can be
-reopened (transcript only) with =mijote --resume=. =Shift-Enter= needs a
-terminal with the kitty keyboard protocol.
+release. Sessions are saved under =~/.local/share/mijote/sessions=, can be browsed
+and reopened anytime via =leader + h= (or =mijote --resume= for the current
+directory), and restore live agent context via ACP =session/resume= /
+=session/load= lazily on the next prompt. =Shift-Enter= needs a terminal
+with the kitty keyboard protocol.
 
 On startup, =mijote= opens a session directly in the current directory (same as
 =leader + N=). Use =leader + n= to start a session in its own git worktree and
@@ -91,4 +95,4 @@ make test
 - *transport*: Agent Client Protocol (ACP) over stdio, via each agent's native flag or adapter.
 - *isolation*: one git worktree per task, so agents never step on each other.
 - *ux*: ratatui TUI, keyboard first, vim-style prompt editing.
-- *persistence*: one JSON record per session; the agent restarts cold behind the old transcript.
+- *persistence*: one JSON record per session with ACP session id, task, and transcript; closed sessions stay archived and reopen lazily.

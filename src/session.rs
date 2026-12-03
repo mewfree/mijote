@@ -356,6 +356,8 @@ pub struct ClosedSession {
     pub key: String,
     pub message: String,
     pub kept_worktree: Option<KeptWorktree>,
+    /// True if an untouched worktree was automatically deleted on close.
+    pub worktree_removed: bool,
 }
 
 /// Worker -> UI messages.
@@ -399,6 +401,8 @@ pub struct Session {
     pub spec: &'static AgentSpec,
     /// Optional user-assigned label for distinguishing parallel sessions.
     pub label: Option<String>,
+    /// Optional task name grouping related sessions together.
+    pub task: Option<String>,
     pub entries: Vec<Entry>,
     pub status: Status,
     /// Set when a turn completes while this session is in the background;
@@ -434,7 +438,9 @@ pub struct Session {
     pub acp_session_id: Option<String>,
     /// True when restored from an on-disk record without an active worker yet.
     restored_from_disk: bool,
-    /// Working directory of the agent (worktree path or launch cwd).
+    /// Original launch/project directory persisted on `Record::cwd` (empty for detached tests).
+    origin_cwd: PathBuf,
+    /// Working directory of the agent (worktree path or origin/launch cwd).
     dir: PathBuf,
     /// Whether the agent advertised `promptCapabilities.embeddedContext`.
     embedded_context: bool,
@@ -476,11 +482,14 @@ impl Session {
         mode: Option<String>,
         ui_tx: Sender<Msg>,
     ) -> Self {
-        let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
+        let dir = worktree
+            .as_ref()
+            .map_or_else(|| cwd.clone(), |w| w.path.clone());
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (perm_tx, _perm_rx) = mpsc::channel();
         let (question_tx, _question_rx) = mpsc::channel();
         let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
+        s.origin_cwd = cwd;
         s.worktree = worktree;
         s.refresh_worktree_state();
         s.preferred_model = model;
@@ -500,20 +509,32 @@ impl Session {
         id: usize,
         key: String,
         spec: &'static AgentSpec,
-        cwd: PathBuf,
+        fallback_cwd: PathBuf,
         worktree: Option<Worktree>,
         rec: Record,
         ui_tx: Sender<Msg>,
     ) -> Self {
-        let dir = worktree.as_ref().map_or(cwd, |w| w.path.clone());
+        let origin_cwd = rec.cwd;
+        let dir = worktree.as_ref().map_or_else(
+            || {
+                if origin_cwd.is_dir() {
+                    origin_cwd.clone()
+                } else {
+                    fallback_cwd
+                }
+            },
+            |w| w.path.clone(),
+        );
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (perm_tx, _perm_rx) = mpsc::channel();
         let (question_tx, _question_rx) = mpsc::channel();
         let mut s = Self::new(id, spec, dir, cmd_tx, perm_tx, question_tx);
         s.key = key;
         s.label = rec.label;
+        s.task = rec.task;
         s.entries = rec.entries;
         s.status = Status::Dormant;
+        s.origin_cwd = origin_cwd;
         s.worktree = worktree;
         s.refresh_worktree_state();
         s.preferred_model = rec.model;
@@ -596,6 +617,7 @@ impl Session {
             key: store::new_key(spec.id),
             spec,
             label: None,
+            task: None,
             entries: Vec::new(),
             status: Status::Starting,
             attention: false,
@@ -615,6 +637,7 @@ impl Session {
             usage: SessionUsage::default(),
             acp_session_id: None,
             restored_from_disk: false,
+            origin_cwd: PathBuf::new(),
             dir,
             embedded_context: false,
             supports_image: false,
@@ -659,11 +682,27 @@ impl Session {
         )
     }
 
-    /// Directory this session operates in (its worktree if isolated, else `fallback`).
+    /// Directory this session operates in (its worktree if isolated, else its
+    /// original directory if present, else `fallback`).
     pub fn dir<'a>(&'a self, fallback: &'a std::path::Path) -> &'a std::path::Path {
-        self.worktree
-            .as_ref()
-            .map_or(fallback, |w| w.path.as_path())
+        if let Some(w) = &self.worktree {
+            w.path.as_path()
+        } else if !self.origin_cwd.as_os_str().is_empty() && self.origin_cwd.is_dir() {
+            self.origin_cwd.as_path()
+        } else {
+            fallback
+        }
+    }
+
+    /// Original project directory recorded for this session, if set.
+    pub fn origin_cwd(&self) -> Option<&std::path::Path> {
+        (!self.origin_cwd.as_os_str().is_empty()).then_some(self.origin_cwd.as_path())
+    }
+
+    /// Whether this session has any transcript entries or user-assigned metadata
+    /// worth saving to disk.
+    pub fn has_content(&self) -> bool {
+        !self.entries.is_empty() || self.label.is_some() || self.task.is_some()
     }
 
     /// Human-friendly title: `<label> · <agent>` when renamed, else `<agent>`.
@@ -679,11 +718,25 @@ impl Session {
         self.worktree_state = self.worktree.as_ref().and_then(|w| w.state().ok());
     }
 
-    /// What to persist for this session.
+    /// What to persist for this session (`closed = false` for active sessions).
     pub fn record(&self, cwd: &std::path::Path) -> Record {
+        self.build_record(cwd, false)
+    }
+
+    /// Archived record written when the user explicitly closes a session.
+    pub fn record_closed(&self, cwd: &std::path::Path) -> Record {
+        self.build_record(cwd, true)
+    }
+
+    fn build_record(&self, fallback_cwd: &std::path::Path, closed: bool) -> Record {
+        let cwd = if self.origin_cwd.as_os_str().is_empty() {
+            fallback_cwd.to_path_buf()
+        } else {
+            self.origin_cwd.clone()
+        };
         Record {
             agent: self.spec.id.to_string(),
-            cwd: cwd.to_path_buf(),
+            cwd,
             worktree: self.worktree.clone(),
             entries: self.entries.clone(),
             model: self
@@ -703,6 +756,9 @@ impl Session {
                 .or_else(|| self.preferred_mode.clone()),
             label: self.label.clone(),
             session_id: self.acp_session_id.clone(),
+            task: self.task.clone(),
+            closed,
+            updated_at: Some(store::now_millis()),
         }
     }
 
@@ -1028,10 +1084,12 @@ impl Session {
             if let Some(t) = thread {
                 let _ = t.join();
             }
-            let (message, kept_worktree) = match worktree {
-                None => (format!("{name} session closed"), None),
+            let (message, kept_worktree, worktree_removed) = match worktree {
+                None => (format!("{name} session closed"), None, false),
                 Some(w) => match w.release() {
-                    Ok(Released::Removed) => (format!("{name} session closed (no changes)"), None),
+                    Ok(Released::Removed) => {
+                        (format!("{name} session closed (no changes)"), None, true)
+                    }
                     Ok(Released::Kept {
                         path,
                         branch,
@@ -1039,10 +1097,12 @@ impl Session {
                     }) => (
                         format!("{name} session closed; kept {branch} at {}", path.display()),
                         Some(KeptWorktree { worktree: w, state }),
+                        false,
                     ),
                     Err(e) => (
                         format!("{name} session closed; worktree cleanup failed: {e}"),
                         None,
+                        false,
                     ),
                 },
             };
@@ -1053,6 +1113,7 @@ impl Session {
                     key,
                     message,
                     kept_worktree,
+                    worktree_removed,
                 }),
             });
         });
@@ -2520,6 +2581,9 @@ for line in sys.stdin:
             mode: Some("plan".into()),
             label: Some("demo".into()),
             session_id: Some("acp-77".into()),
+            task: None,
+            closed: false,
+            updated_at: None,
         };
         let mut s = Session::restored(
             1,
