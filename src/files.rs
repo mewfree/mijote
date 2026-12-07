@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::agent::acp::PromptBlock;
 
@@ -15,9 +16,23 @@ const MAX_EMBED_BYTES: u64 = 64 * 1024;
 /// Maximum raw image size (in bytes) accepted for ACP `image` prompt blocks.
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
+/// Monotonic ID generator for attached images (starts above probe ID 31).
+static NEXT_IMAGE_ID: AtomicU32 = AtomicU32::new(100);
+
+fn next_image_id() -> u32 {
+    loop {
+        let id = NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && id != 31 {
+            return id;
+        }
+    }
+}
+
 /// A base64-encoded image ready to attach to an ACP `session/prompt` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAttachment {
+    /// Process-unique non-zero ID (used as Kitty graphics image ID).
+    pub id: u32,
     /// Base64-encoded image bytes.
     pub data: String,
     /// MIME type (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`).
@@ -106,6 +121,7 @@ pub fn load_image_bytes(
         })
         .ok_or_else(|| "unsupported image format (expected PNG, JPEG, GIF, or WebP)".to_string())?;
     Ok(ImageAttachment {
+        id: next_image_id(),
         data: crate::clipboard::base64(bytes),
         mime_type: mime.to_string(),
         uri,

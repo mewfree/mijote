@@ -17,7 +17,12 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
+mod graphics;
 mod markdown;
+
+#[cfg(test)]
+pub use graphics::GraphicsMode;
+pub use graphics::{KittyGraphics, ScreenThumb, DEFAULT_THUMB_COLS, THUMB_ROWS, THUMB_STRIP_ROWS};
 
 use crate::agent::acp::{CostInfo, ElicitationRequest, FieldKind, TokenUsage, ToolContent};
 use crate::agent::install::AgentStatus;
@@ -60,18 +65,34 @@ pub fn queue_height(s: &Session) -> u16 {
     (1 + s.queue.len().min(MAX_QUEUE_VISIBLE)) as u16
 }
 
+/// Number of vertical rows reserved inside the prompt box for inline image
+/// thumbnails (`0` when Kitty graphics are unavailable or no images are active).
+pub fn thumb_height(app: &App) -> u16 {
+    if app.image_previews && app.active_image_count() > 0 {
+        THUMB_STRIP_ROWS
+    } else {
+        0
+    }
+}
+
 /// Screen areas: header, transcript, queued tray, prompt box, status bar.
 /// Shared by rendering and mouse hit-testing so they cannot drift apart.
-fn layout(area: Rect, input_lines: usize, queue_rows: u16) -> [Rect; 5] {
+fn layout(area: Rect, input_lines: usize, queue_rows: u16, thumb_rows: u16) -> [Rect; 5] {
     // The prompt box grows with the number of lines typed, up to a cap.
     let rows = (input_lines as u16).min(MAX_INPUT_ROWS);
-    let max_queue = area.height.saturating_sub(rows + 2 + 1 + 1 + 3);
+    let thumbs = if thumb_rows > 0 && area.height >= rows + thumb_rows + 8 {
+        thumb_rows
+    } else {
+        0
+    };
+    let input_h = rows + thumbs + 2;
+    let max_queue = area.height.saturating_sub(input_h + 1 + 1 + 3);
     let q = queue_rows.min(max_queue);
     Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(q),
-        Constraint::Length(rows + 2),
+        Constraint::Length(input_h),
         Constraint::Length(1),
     ])
     .areas(area)
@@ -86,13 +107,20 @@ pub enum Region {
 }
 
 /// The transcript's screen rectangle.
-pub fn transcript_area(area: Rect, input_lines: usize, queue_rows: u16) -> Rect {
-    layout(area, input_lines, queue_rows)[1]
+pub fn transcript_area(area: Rect, input_lines: usize, queue_rows: u16, thumb_rows: u16) -> Rect {
+    layout(area, input_lines, queue_rows, thumb_rows)[1]
 }
 
 /// Map a terminal cell to the region it falls in, for a terminal of `area`.
-pub fn locate(area: Rect, input_lines: usize, queue_rows: u16, col: u16, row: u16) -> Region {
-    let [_, transcript, _, input, _] = layout(area, input_lines, queue_rows);
+pub fn locate(
+    area: Rect,
+    input_lines: usize,
+    queue_rows: u16,
+    thumb_rows: u16,
+    col: u16,
+    row: u16,
+) -> Region {
+    let [_, transcript, _, input, _] = layout(area, input_lines, queue_rows, thumb_rows);
     let at = |r: Rect| r.contains((col, row).into());
     if at(transcript) {
         Region::Transcript
@@ -105,9 +133,11 @@ pub fn locate(area: Rect, input_lines: usize, queue_rows: u16, col: u16, row: u1
 
 pub fn render(f: &mut Frame, app: &App) {
     app.cursor_pos.set(None);
+    app.visible_thumbs.borrow_mut().clear();
     let queue_rows = app.current().map_or(0, queue_height);
+    let thumb_rows = thumb_height(app);
     let [header, transcript, queue, input, status] =
-        layout(f.area(), app.input.line_count(), queue_rows);
+        layout(f.area(), app.input.line_count(), queue_rows, thumb_rows);
     render_header(f, app, header);
     render_transcript(f, app, transcript);
     if queue.height > 0 {
@@ -170,10 +200,12 @@ pub fn render(f: &mut Frame, app: &App) {
         render_confirm(f, c);
         modal_open = true;
     }
+    let mut modal_covers_input = modal_open;
     if !modal_open {
         if app.leader && app.leader_hint {
             render_leader_popup(f, app, status);
             modal_open = true;
+            modal_covers_input = true;
         } else if let Some(popup) = &app.slash {
             render_slash_popup(f, popup, input);
             modal_open = true;
@@ -184,6 +216,9 @@ pub fn render(f: &mut Frame, app: &App) {
     }
     if modal_open {
         app.visible_links.borrow_mut().clear();
+    }
+    if modal_covers_input {
+        app.visible_thumbs.borrow_mut().clear();
     }
 }
 
@@ -1955,6 +1990,18 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    let text_rows = (app.input.line_count() as u16).min(MAX_INPUT_ROWS);
+    let show_thumbs =
+        app.image_previews && image_count > 0 && inner.height >= text_rows + THUMB_STRIP_ROWS;
+    let text_area = if show_thumbs {
+        Rect {
+            height: text_rows,
+            ..inner
+        }
+    } else {
+        inner
+    };
+
     let prompt = |style: Style| Span::styled("› ", style);
     let lines: Vec<Line> = if app.input.is_empty() && !active {
         let hint = if app.sessions.is_empty() {
@@ -1970,7 +2017,7 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         vec![Line::from(vec![prompt(DIM), Span::styled(hint, DIM)])]
     } else {
         // Scroll sideways and vertically just enough to keep the cursor in view.
-        let room = (inner.width as usize).saturating_sub(3).max(1);
+        let room = (text_area.width as usize).saturating_sub(3).max(1);
         let (crow, ccol) = app.input.cursor_pos();
         let off = (ccol + 1).saturating_sub(room);
         let rows = app.input.line_count().min(MAX_INPUT_ROWS as usize);
@@ -1978,9 +2025,9 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         // Insert mode uses the terminal cursor; normal mode paints a block.
         let paint_block = app.mode == Mode::Normal && !app.sessions.is_empty();
         if active && !(app.leader && app.leader_hint) {
-            let x = inner.x + 2 + (ccol - off) as u16;
-            if x < inner.right() {
-                let pos = (x, inner.y + (crow - first) as u16);
+            let x = text_area.x + 2 + (ccol - off) as u16;
+            if x < text_area.right() {
+                let pos = (x, text_area.y + (crow - first) as u16);
                 f.set_cursor_position(pos);
                 app.cursor_pos.set(Some(pos));
             }
@@ -2015,7 +2062,81 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
             })
             .collect()
     };
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines), text_area);
+
+    if show_thumbs {
+        let thumb_area = Rect {
+            x: inner.x,
+            y: inner.y + text_rows,
+            width: inner.width,
+            height: THUMB_STRIP_ROWS,
+        };
+        render_input_thumbs(f, app, thumb_area);
+    }
+}
+
+fn render_input_thumbs(f: &mut Frame, app: &App, area: Rect) {
+    let entries = app.active_image_entries();
+    if entries.is_empty() || area.height < THUMB_STRIP_ROWS || area.width < 6 {
+        return;
+    }
+    let thumb_cols = app.thumb_cols.max(4);
+    let step = thumb_cols + graphics::THUMB_GAP;
+    let x0 = area.x.saturating_add(2);
+    let avail = area.right().saturating_sub(x0);
+    if avail < thumb_cols {
+        return;
+    }
+
+    let total = entries.len();
+    let max_all = (1 + (avail - thumb_cols) / step) as usize;
+    let (show_count, overflow) = if total <= max_all {
+        (total, 0)
+    } else {
+        // Reserve space for a compact `+N` suffix on the caption row.
+        let avail_with_more = avail.saturating_sub(6);
+        let fit_n = if avail_with_more >= thumb_cols {
+            (1 + (avail_with_more - thumb_cols) / step) as usize
+        } else {
+            1
+        };
+        let show = fit_n.min(total.saturating_sub(1)).max(1);
+        (show, total - show)
+    };
+
+    let mut label_spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+    let mut thumbs = app.visible_thumbs.borrow_mut();
+    for (i, (placeholder, id)) in entries.iter().take(show_count).enumerate() {
+        let x = x0 + (i as u16) * step;
+        thumbs.push(ScreenThumb {
+            id: *id,
+            x,
+            y: area.y + 1,
+            cols: thumb_cols,
+            rows: THUMB_ROWS,
+        });
+        let tag = placeholder
+            .strip_prefix("[Image ")
+            .and_then(|s| s.strip_suffix(']'))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("#{}", i + 1));
+        let tag_w = str_width(&tag);
+        let pad = (thumb_cols as usize).saturating_sub(tag_w);
+        label_spans.push(Span::styled(tag, DIM));
+        let trailing = if i + 1 < show_count || overflow > 0 {
+            pad + graphics::THUMB_GAP as usize
+        } else {
+            pad
+        };
+        if trailing > 0 {
+            label_spans.push(Span::raw(" ".repeat(trailing)));
+        }
+    }
+    if overflow > 0 {
+        label_spans.push(Span::styled(format!("+{overflow}"), DIM));
+    }
+    let label_area = Rect { height: 1, ..area };
+    f.render_widget(Paragraph::new(Line::from(label_spans)), label_area);
 }
 
 fn search_count_span(app: &App) -> Span<'static> {
@@ -5155,7 +5276,7 @@ mod tests {
 
         let transcript_highlights = |term: &Terminal<TestBackend>, app: &App| {
             let buf = term.backend().buffer();
-            let view = transcript_area(buf.area, app.input.line_count(), 0);
+            let view = transcript_area(buf.area, app.input.line_count(), 0, 0);
             let mut cur_hl = String::new();
             let mut other_hl = String::new();
             for y in view.y..view.bottom() {
@@ -6320,9 +6441,12 @@ mod tests {
         let qh = queue_height(&app.sessions[0]);
         assert_eq!(qh, 4);
         let area = Rect::new(0, 0, 90, 24);
-        let t_area = transcript_area(area, 1, qh);
-        assert_eq!(locate(area, 1, qh, 5, t_area.bottom()), Region::Other);
-        assert_eq!(locate(area, 1, qh, 5, t_area.bottom() + qh), Region::Input);
+        let t_area = transcript_area(area, 1, qh, 0);
+        assert_eq!(locate(area, 1, qh, 0, 5, t_area.bottom()), Region::Other);
+        assert_eq!(
+            locate(area, 1, qh, 0, 5, t_area.bottom() + qh),
+            Region::Input
+        );
 
         // Interrupting state shows `sending next (interrupting…)` and `»` marker.
         app.sessions[0].send_now("urgent now".into());
@@ -6567,5 +6691,139 @@ mod tests {
         assert!(hist_all.contains("[billing]"), "{hist_all}");
         assert!(hist_all.contains("add stripe webhook"), "{hist_all}");
         assert!(hist_all.contains("other-proj"), "{hist_all}");
+    }
+
+    #[test]
+    fn render_image_thumbnail_strip_layout_modals_overflow_and_kitty_sync() {
+        use image::codecs::png::PngEncoder;
+        use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
+
+        let make_png = |r, g, b| {
+            let img = RgbaImage::from_pixel(32, 24, Rgba([r, g, b, 255]));
+            let mut raw = Vec::new();
+            PngEncoder::new(&mut raw)
+                .write_image(img.as_raw(), 32, 24, ColorType::Rgba8.into())
+                .unwrap();
+            raw
+        };
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            PathBuf::from("/work"),
+            PathBuf::from("/wt"),
+            crate::store::Store::new(tempfile::tempdir().unwrap().keep()),
+            tx,
+        );
+        app.image_previews = true;
+        let (mut s, _) = Session::detached(0, find("claude").unwrap());
+        s.status = Status::Idle;
+        s.set_supports_image(true);
+        app.sessions.push(s);
+        app.mode = Mode::Insert;
+
+        // No images yet -> thumb_height is 0 and no visible_thumbs.
+        assert_eq!(thumb_height(&app), 0);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(app.visible_thumbs.borrow().is_empty());
+
+        // Attach two images -> prompt expands by THUMB_STRIP_ROWS and shows #1 / #2.
+        for rgb in [(200, 50, 50), (50, 200, 50)] {
+            app.handle_clipboard_image(Ok(Some(crate::clipboard::ClipboardImage::Bytes {
+                data: make_png(rgb.0, rgb.1, rgb.2),
+                mime_type: "image/png".into(),
+            })));
+        }
+        assert_eq!(thumb_height(&app), THUMB_STRIP_ROWS);
+        let completed = term.draw(|f| render(f, &app)).unwrap();
+        let cur_buf = completed.buffer.clone();
+        let screen = dump(&term);
+        assert!(screen.contains("2 images"), "{screen}");
+        assert!(screen.contains("#1"), "{screen}");
+        assert!(screen.contains("#2"), "{screen}");
+
+        let thumbs = app.visible_thumbs.borrow().clone();
+        assert_eq!(thumbs.len(), 2);
+        assert_eq!(thumbs[0].rows, THUMB_ROWS);
+        assert_eq!(thumbs[0].cols, DEFAULT_THUMB_COLS);
+        assert_eq!(thumbs[0].y, thumbs[1].y);
+        assert!(thumbs[1].x >= thumbs[0].x + thumbs[0].cols + 2);
+
+        // `locate` and `transcript_area` respect the taller input box.
+        let area = Rect::new(0, 0, 80, 24);
+        let t_area = transcript_area(area, 1, 0, THUMB_STRIP_ROWS);
+        assert_eq!(
+            locate(area, 1, 0, THUMB_STRIP_ROWS, thumbs[0].x, thumbs[0].y),
+            Region::Input
+        );
+        assert_eq!(
+            locate(area, 1, 0, THUMB_STRIP_ROWS, 5, t_area.bottom() - 1),
+            Region::Transcript
+        );
+
+        // Sync through KittyGraphics in TmuxPassthrough mode emits wrapped APCs.
+        let mut gfx = KittyGraphics::new(GraphicsMode::TmuxPassthrough, (8, 16));
+        let mut out = Vec::new();
+        gfx.sync(
+            &mut out,
+            &thumbs,
+            |id| app.image_by_id(id),
+            &app.retained_image_ids(),
+            None,
+            &cur_buf,
+            app.cursor_pos.get(),
+        )
+        .unwrap();
+        let wire = String::from_utf8(out).unwrap();
+        assert!(wire.contains("\x1bPtmux;\x1b\x1b_Ga=t,f=100"));
+        assert!(wire.contains(&format!("a=p,i={},p=1", thumbs[0].id)));
+        assert!(wire.contains(&format!("a=p,i={},p=1", thumbs[1].id)));
+
+        // Backspace invalidates `[Image #2]` -> thumbnail #2 vanishes immediately.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        term.draw(|f| render(f, &app)).unwrap();
+        let after_bs = app.visible_thumbs.borrow().clone();
+        assert_eq!(after_bs.len(), 1);
+        assert_eq!(after_bs[0].id, thumbs[0].id);
+
+        // Opening a modal or leader popup hides thumbnails; slash popup above input keeps them.
+        app.mode = Mode::Help;
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(app.visible_thumbs.borrow().is_empty());
+
+        app.mode = Mode::Normal;
+        app.leader = true;
+        app.leader_hint = true;
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(app.visible_thumbs.borrow().is_empty());
+        app.leader = false;
+        app.leader_hint = false;
+
+        // Narrow terminal with many images displays a `+N` overflow marker and clips cleanly.
+        app.mode = Mode::Insert;
+        for i in 0..6u8 {
+            app.handle_clipboard_image(Ok(Some(crate::clipboard::ClipboardImage::Bytes {
+                data: make_png(i * 30, 100, 200),
+                mime_type: "image/png".into(),
+            })));
+        }
+        let mut narrow = Terminal::new(TestBackend::new(34, 24)).unwrap();
+        narrow.draw(|f| render(f, &app)).unwrap();
+        let narrow_screen = dump(&narrow);
+        let narrow_thumbs = app.visible_thumbs.borrow().clone();
+        assert!(!narrow_thumbs.is_empty());
+        assert!(narrow_thumbs.len() < app.active_image_count());
+        assert!(narrow_screen.contains('+'), "{narrow_screen}");
+        for t in &narrow_thumbs {
+            assert!(t.x + t.cols < 34, "thumb overflows narrow terminal: {t:?}");
+        }
+
+        // Very short terminal collapses thumbnail strip to preserve transcript rows.
+        let mut short = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        short.draw(|f| render(f, &app)).unwrap();
+        assert!(app.visible_thumbs.borrow().is_empty());
     }
 }

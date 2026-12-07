@@ -586,6 +586,12 @@ pub struct App {
     pub transcript_text: RefCell<Vec<String>>,
     /// Clickable markdown links currently visible on screen (for OSC 8).
     pub visible_links: RefCell<Vec<ui::ScreenLink>>,
+    /// Inline image thumbnail slots currently visible in the prompt box.
+    pub visible_thumbs: RefCell<Vec<ui::ScreenThumb>>,
+    /// Whether the active terminal supports Kitty graphics thumbnail previews.
+    pub image_previews: bool,
+    /// Visual column width for each inline thumbnail slot.
+    pub thumb_cols: u16,
     /// Rendered transcript line index -> trace block start entry index, for
     /// clicking `▸`/`▾` summary rows to expand or collapse individual blocks.
     pub trace_toggles: RefCell<Vec<(usize, usize)>>,
@@ -673,6 +679,9 @@ impl App {
             selection: None,
             transcript_text: RefCell::new(Vec::new()),
             visible_links: RefCell::new(Vec::new()),
+            visible_thumbs: RefCell::new(Vec::new()),
+            image_previews: false,
+            thumb_cols: ui::DEFAULT_THUMB_COLS,
             trace_toggles: RefCell::new(Vec::new()),
             cursor_pos: Cell::new(None),
             pending_copy: None,
@@ -1280,6 +1289,37 @@ impl App {
             .count()
     }
 
+    /// Active `(placeholder, image_id)` pairs ordered by their first appearance
+    /// in the prompt editor (without cloning encoded image payloads).
+    pub fn active_image_entries(&self) -> Vec<(String, u32)> {
+        if self.images.is_empty() {
+            return Vec::new();
+        }
+        let text = self.input.text();
+        let mut found: Vec<(usize, &str, u32)> = self
+            .images
+            .iter()
+            .filter_map(|(ph, att)| text.find(ph.as_str()).map(|pos| (pos, ph.as_str(), att.id)))
+            .collect();
+        found.sort_by_key(|(pos, _, _)| *pos);
+        found
+            .into_iter()
+            .map(|(_, ph, id)| (ph.to_string(), id))
+            .collect()
+    }
+
+    /// Look up a retained prompt image attachment by its process-unique ID.
+    pub fn image_by_id(&self, id: u32) -> Option<&ImageAttachment> {
+        self.images
+            .iter()
+            .find_map(|(_, att)| (att.id == id).then_some(att))
+    }
+
+    /// Process-unique IDs of all image attachments currently retained by the prompt.
+    pub fn retained_image_ids(&self) -> Vec<u32> {
+        self.images.iter().map(|(_, att)| att.id).collect()
+    }
+
     /// Return attached images whose placeholder still appears in `text`,
     /// ordered by their first appearance in `text`.
     fn active_images_for(&self, text: &str) -> Vec<(String, ImageAttachment)> {
@@ -1323,7 +1363,15 @@ impl App {
             return;
         }
         let queue_rows = self.current().map_or(0, ui::queue_height);
-        let region = ui::locate(area, self.input.line_count(), queue_rows, ev.column, ev.row);
+        let thumb_rows = ui::thumb_height(self);
+        let region = ui::locate(
+            area,
+            self.input.line_count(),
+            queue_rows,
+            thumb_rows,
+            ev.column,
+            ev.row,
+        );
         match ev.kind {
             MouseEventKind::ScrollUp if region != Region::Other => self.scroll_up(3),
             MouseEventKind::ScrollDown if region != Region::Other => {
@@ -1348,7 +1396,8 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                 // Dragging past an edge scrolls, so a selection can grow
                 // beyond one screen.
-                let view = ui::transcript_area(area, self.input.line_count(), queue_rows);
+                let view =
+                    ui::transcript_area(area, self.input.line_count(), queue_rows, thumb_rows);
                 if ev.row < view.y {
                     self.scroll_up(1);
                 } else if ev.row >= view.bottom() {
@@ -1388,7 +1437,8 @@ impl App {
     /// transcript area so drags past its edges keep extending the selection.
     fn content_pos(&self, area: Rect, ev: MouseEvent) -> Option<(usize, u16)> {
         let queue_rows = self.current().map_or(0, ui::queue_height);
-        let view = ui::transcript_area(area, self.input.line_count(), queue_rows);
+        let thumb_rows = ui::thumb_height(self);
+        let view = ui::transcript_area(area, self.input.line_count(), queue_rows, thumb_rows);
         if view.height == 0 || view.width == 0 {
             return None;
         }

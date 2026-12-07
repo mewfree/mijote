@@ -137,3 +137,6 @@ Rich permission modal (kind badge, locations, command/diff previews, =a=/=r=/=1-
 
 ** DONE Context usage, uncached tokens, and Claude cache TTL
 Live context gauge and =leader + u= usage modal (window usage, cost, cache-hit %, cross-provider uncached input badge, =mijote ask= summary), plus Claude SDK prompt cache TTL countdown and expiration indicator.
+
+** DONE Image thumbnail previews (Kitty Graphics Protocol)
+Inline thumbnail strip inside the prompt box (=src/ui/graphics.rs=, =src/ui/mod.rs=) for attached images in Kitty Graphics Protocol terminals (Kitty, Ghostty, Rex, WezTerm, Konsole), with native Zellij 0.45+ support, tmux DCS passthrough (=allow-passthrough on=/=all=), aspect-preserving PNG downscaling, upload-once placement diffing, modal hiding, and =MIJOTE_IMAGE_PREVIEWS= override.

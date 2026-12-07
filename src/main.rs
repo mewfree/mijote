@@ -405,6 +405,9 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
         );
     }
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let mut graphics = ui::KittyGraphics::probe();
+    app.image_previews = graphics.is_enabled();
+    app.thumb_cols = graphics.thumb_cols();
     let mut mouse_on = false;
     let mut prev_buf: Option<ratatui::buffer::Buffer> = None;
     let mut prev_links: Vec<ui::ScreenLink> = Vec::new();
@@ -435,7 +438,9 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
             }
             let completed = terminal.draw(|f| ui::render(f, &app))?;
             let links = app.visible_links.borrow().clone();
-            if prev_buf.as_ref() != Some(completed.buffer) || prev_links != links {
+            let thumbs = app.visible_thumbs.borrow().clone();
+            let buf_changed = prev_buf.as_ref() != Some(completed.buffer);
+            if buf_changed || prev_links != links {
                 if !links.is_empty() {
                     let _ = ui::write_osc8_links(
                         &mut std::io::stdout(),
@@ -444,8 +449,22 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
                         app.cursor_pos.get(),
                     );
                 }
-                prev_buf = Some(completed.buffer.clone());
                 prev_links = links;
+            }
+            if graphics.is_enabled() {
+                let retained = app.retained_image_ids();
+                let _ = graphics.sync(
+                    &mut std::io::stdout(),
+                    &thumbs,
+                    |id| app.image_by_id(id),
+                    &retained,
+                    prev_buf.as_ref(),
+                    completed.buffer,
+                    app.cursor_pos.get(),
+                );
+            }
+            if buf_changed {
+                prev_buf = Some(completed.buffer.clone());
             }
             if let Some(text) = app.pending_copy.take() {
                 if clipboard::copy(&text).is_err() {
@@ -457,12 +476,17 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
                     TermEvent::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                     TermEvent::Paste(text) => app.handle_paste(&text),
                     TermEvent::Mouse(m) => app.handle_mouse(m, terminal.size()?.into()),
+                    TermEvent::Resize(_, _) => {
+                        let _ = graphics.refresh_cell_size(&mut std::io::stdout());
+                        app.thumb_cols = graphics.thumb_cols();
+                    }
                     _ => {}
                 }
             }
         }
         Ok(())
     })();
+    let _ = graphics.clear_all(&mut std::io::stdout());
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     if mouse_on {
         let _ = execute!(std::io::stdout(), DisableMouseCapture);

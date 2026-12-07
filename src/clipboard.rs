@@ -36,6 +36,60 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Decode standard RFC 4648 base64 (ignoring ASCII whitespace).
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let total = vals.len() + pad;
+    if !total.is_multiple_of(4) || pad > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((total / 4) * 3);
+    let (chunks, rem) = vals.as_chunks::<4>();
+    for c in chunks {
+        let n =
+            ((c[0] as u32) << 18) | ((c[1] as u32) << 12) | ((c[2] as u32) << 6) | (c[3] as u32);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    match rem {
+        [] => {}
+        [a, b] if pad == 2 => {
+            let n = ((*a as u32) << 18) | ((*b as u32) << 12);
+            out.push((n >> 16) as u8);
+        }
+        [a, b, c] if pad == 1 => {
+            let n = ((*a as u32) << 18) | ((*b as u32) << 12) | ((*c as u32) << 6);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 pub fn copy(text: &str) -> std::io::Result<()> {
     let mut out = std::io::stdout();
     write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
@@ -258,7 +312,7 @@ fn read_image_linux() -> Result<Option<ClipboardImage>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::{base64, base64_decode};
 
     #[test]
     fn base64_matches_rfc4648_vectors() {
@@ -267,5 +321,22 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn base64_decode_round_trips_and_rejects_invalid() {
+        for raw in [
+            b"".as_slice(),
+            b"f",
+            b"fo",
+            b"foo",
+            b"foobar",
+            &[0, 1, 2, 253, 254, 255],
+        ] {
+            assert_eq!(base64_decode(&base64(raw)).as_deref(), Some(raw));
+        }
+        assert!(base64_decode("Zg=").is_none());
+        assert!(base64_decode("!!!").is_none());
+        assert!(base64_decode("Zg==A").is_none());
     }
 }
