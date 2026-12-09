@@ -21,7 +21,7 @@ review/merge flow for session branches. See =project.org= for the plan.
 
 #+begin_src sh
 mijote            # open the TUI on a new session in the current directory
-mijote --resume   # reopen saved sessions for this directory
+mijote --resume   # reopen the most recent saved session for this directory
 mijote agents     # list backends
 mijote install claude
 mijote ask claude "explain this repo"
@@ -70,8 +70,9 @@ immediately from any mode. Permission requests pop up as a modal: =1-9= choose,
 =Esc= rejects. Scroll with the wheel, PgUp/PgDn or leader + arrows; drag with
 the mouse to select transcript text, which is copied to the clipboard on
 release. Sessions are saved under =~/.local/share/mijote/sessions=, can be browsed
-and reopened anytime via =leader + h= (or =mijote --resume= for the current
-directory), and restore live agent context via ACP =session/resume= /
+and reopened anytime via =leader + h= (or =mijote --resume= to reopen the
+latest session for the current directory), and restore live agent context
+via ACP =session/resume= /
 =session/load= lazily on the next prompt. =Shift-Enter= needs a terminal
 with the kitty keyboard protocol.
 

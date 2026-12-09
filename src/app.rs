@@ -848,45 +848,53 @@ impl App {
         }
     }
 
-    /// Reopen sessions saved for this directory lazily (`Status::Dormant`).
-    /// Workers only spawn when the user prompts or wakes a session, resuming
-    /// live ACP context via `session/resume` or `session/load` when available.
+    /// Reopen the most recently updated session saved for this directory lazily
+    /// (`Status::Dormant`). Its worker only spawns when the user prompts or
+    /// wakes it, resuming live ACP context via `session/resume` or
+    /// `session/load` when available. Older sessions remain accessible in the
+    /// history browser (`leader + h`).
     pub fn restore(&mut self) {
-        for (key, rec) in self.store.load(&self.cwd) {
-            let Some(spec) = agent::find(&rec.agent) else {
-                continue;
-            };
-            let mut missing_wt_note = None;
-            let worktree = match rec.worktree.clone() {
-                Some(w) if w.path.is_dir() => Some(w),
-                Some(w) => {
-                    missing_wt_note = Some(format!(
-                        "worktree {} is gone, running in the current directory",
-                        w.path.display()
-                    ));
-                    None
-                }
-                None => None,
-            };
-            let id = self.next_id;
-            self.next_id += 1;
-            let mut s = Session::restored(
-                id,
-                key,
-                spec,
-                self.cwd.clone(),
-                worktree,
-                rec,
-                self.ui_tx.clone(),
-            );
-            if let Some(note) = missing_wt_note {
-                s.entries.push(Entry::Notice(note));
+        let Some((key, rec, spec)) = self
+            .store
+            .load(&self.cwd)
+            .into_iter()
+            .find_map(|(key, rec)| agent::find(&rec.agent).map(|spec| (key, rec, spec)))
+        else {
+            return;
+        };
+        let was_closed = rec.closed;
+        let mut missing_wt_note = None;
+        let worktree = match rec.worktree.clone() {
+            Some(w) if w.path.is_dir() => Some(w),
+            Some(w) => {
+                missing_wt_note = Some(format!(
+                    "worktree {} is gone, running in the current directory",
+                    w.path.display()
+                ));
+                None
             }
-            self.sessions.push(s);
+            None => None,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut s = Session::restored(
+            id,
+            key,
+            spec,
+            self.cwd.clone(),
+            worktree,
+            rec,
+            self.ui_tx.clone(),
+        );
+        if let Some(note) = missing_wt_note {
+            s.entries.push(Entry::Notice(note));
         }
-        // Records load oldest first; land on the newest, like `open_session`.
+        self.sessions.push(s);
         self.selected = self.sessions.len().saturating_sub(1);
-        // If no persisted prompt history file exists yet, seed from restored transcripts.
+        if was_closed {
+            self.persist(id);
+        }
+        // If no persisted prompt history file exists yet, seed from the restored transcript.
         if self.history.is_empty() {
             for s in &self.sessions {
                 for entry in &s.entries {
@@ -4225,7 +4233,9 @@ mod tests {
         app.handle_key(key(KeyCode::Char(' ')));
         app.handle_key(key(KeyCode::Char('d')));
         app.handle_key(key(KeyCode::Char('y')));
-        assert!(app.store.load(app.cwd()).is_empty());
+        let after_close = app.store.load(app.cwd());
+        assert_eq!(after_close.len(), 1);
+        assert!(after_close[0].1.closed);
     }
 
     fn click(col: u16, row: u16) -> MouseEvent {
@@ -6444,6 +6454,72 @@ mod tests {
     }
 
     #[test]
+    fn restore_reopens_only_latest_session_for_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let cwd = dir.path().join("repo");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let make = |agent: &str, dir: &PathBuf, closed: bool, updated_at: u64, label: &str| {
+            crate::store::Record {
+                agent: agent.into(),
+                cwd: dir.clone(),
+                worktree: None,
+                entries: vec![Entry::User(format!("prompt-{label}"))],
+                model: None,
+                effort: None,
+                mode: None,
+                label: Some(label.into()),
+                session_id: Some(format!("acp-{label}")),
+                task: None,
+                closed,
+                updated_at: Some(updated_at),
+            }
+        };
+
+        // Older open sessions in this directory.
+        store
+            .save("100-claude", &make("claude", &cwd, false, 1_000, "older"))
+            .unwrap();
+        store
+            .save("200-codex", &make("codex", &cwd, false, 2_000, "middle"))
+            .unwrap();
+        // Most recently updated valid session in this directory (even though closed).
+        store
+            .save("150-claude", &make("claude", &cwd, true, 3_000, "latest"))
+            .unwrap();
+        // Newer record for a removed/unknown agent in this directory must be skipped.
+        store
+            .save(
+                "400-unknown",
+                &make("removed-agent", &cwd, false, 4_000, "unknown"),
+            )
+            .unwrap();
+        // Newer record in a different directory must be ignored.
+        store
+            .save("500-claude", &make("claude", &other, false, 5_000, "other"))
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+        app.restore();
+
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.sessions[0].key, "150-claude");
+        assert_eq!(app.sessions[0].label.as_deref(), Some("latest"));
+        assert_eq!(app.sessions[0].status, Status::Dormant);
+        // Restoring a closed latest record clears `closed` on disk; older records remain in store.
+        let reloaded = store.load(&cwd);
+        let latest = reloaded.iter().find(|(k, _)| k == "150-claude").unwrap();
+        assert!(!latest.1.closed);
+        assert_eq!(reloaded.len(), 4);
+        let _ = app.close_all();
+    }
+
+    #[test]
     fn task_assignment_groups_switcher_persists_and_supports_slash_command() {
         let (mut app, _) = app_with_session();
         let (mut s1, _) = Session::detached(1, crate::agent::find("codex").unwrap());
@@ -6520,8 +6596,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('d')));
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.sessions.is_empty());
-        // `--resume` (`store.load`) skips closed records, while `load_all` retains them.
-        assert!(store.load(&cwd).is_empty());
+        // Closing archives the record (`closed = true`) on disk instead of deleting it.
+        let local = store.load(&cwd);
+        assert_eq!(local.len(), 1);
+        assert!(local[0].1.closed);
         assert_eq!(store.load_all().len(), 1);
         assert!(store.load_all()[0].1.closed);
 
@@ -6578,7 +6656,9 @@ mod tests {
         assert_eq!(app.sessions[0].acp_session_id.as_deref(), Some("acp-other"));
         assert_eq!(app.sessions[0].task.as_deref(), Some("billing"));
         // Reopening clears `closed` on disk under its original directory.
-        assert_eq!(store.load(&other).len(), 1);
+        let reopened = store.load(&other);
+        assert_eq!(reopened.len(), 1);
+        assert!(!reopened[0].1.closed);
 
         // Opening History again and pressing Enter on the already-open record switches without duplicating.
         app.handle_key(key(KeyCode::Char(' ')));

@@ -42,8 +42,8 @@ pub struct Record {
     /// Optional task name grouping related sessions together.
     #[serde(default)]
     pub task: Option<String>,
-    /// Whether the user explicitly closed this session (archived for the
-    /// history browser, skipped by `--resume`).
+    /// Whether the user explicitly closed this session (archived in the
+    /// history browser).
     #[serde(default)]
     pub closed: bool,
     /// Last-saved unix timestamp in milliseconds (used to sort history).
@@ -280,26 +280,14 @@ impl Store {
         entries
     }
 
-    /// Active (non-closed) records saved for `cwd`, oldest first. Unreadable
-    /// or corrupt files are skipped rather than blocking startup.
+    /// Valid session records saved for `cwd` (both open and closed), sorted
+    /// newest first by last-updated timestamp. Unreadable or corrupt files are
+    /// skipped rather than blocking startup.
     pub fn load(&self, cwd: &Path) -> Vec<(String, Record)> {
-        let Ok(dir) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, Record)> = dir
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension()? != "json" {
-                    return None;
-                }
-                let key = path.file_stem()?.to_string_lossy().into_owned();
-                let record: Record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-                (!record.closed && record.cwd == cwd).then_some((key, record))
-            })
-            .collect();
-        out.sort_by(|a, b| key_order(&a.0).cmp(&key_order(&b.0)));
-        out
+        self.load_all()
+            .into_iter()
+            .filter(|(_, record)| record.cwd == cwd)
+            .collect()
     }
 
     /// All valid session records across every directory (both open and closed),
@@ -421,14 +409,14 @@ mod tests {
 
         let loaded = store.load(Path::new("/p"));
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].0, "1-claude");
-        assert_eq!(loaded[0].1.label.as_deref(), Some("fix-retry"));
-        assert_eq!(loaded[0].1.effort.as_deref(), Some("high"));
-        assert_eq!(loaded[0].1.mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(loaded[1].0, "2-codex");
-        assert_eq!(loaded[1].1.label, None);
-        assert_eq!(loaded[1].1.effort, None);
-        assert_eq!(loaded[1].1.mode, None);
+        assert_eq!(loaded[0].0, "2-codex");
+        assert_eq!(loaded[0].1.label, None);
+        assert_eq!(loaded[0].1.effort, None);
+        assert_eq!(loaded[0].1.mode, None);
+        assert_eq!(loaded[1].0, "1-claude");
+        assert_eq!(loaded[1].1.label.as_deref(), Some("fix-retry"));
+        assert_eq!(loaded[1].1.effort.as_deref(), Some("high"));
+        assert_eq!(loaded[1].1.mode.as_deref(), Some("acceptEdits"));
     }
 
     #[test]
@@ -574,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn load_excludes_closed_while_load_all_returns_newest_first_across_dirs() {
+    fn load_returns_dir_records_newest_first_including_closed_and_load_all_spans_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("sessions"));
 
@@ -594,11 +582,14 @@ mod tests {
         other.updated_at = Some(2_000);
         store.save("2000-codex", &other).unwrap();
 
-        // `load` only returns open records for the requested directory.
+        // `load` returns all records for the requested directory, newest first by `updated_at`.
         let local = store.load(Path::new("/repo-a"));
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0].0, "1000-claude");
-        assert_eq!(local[0].1.task.as_deref(), Some("auth"));
+        assert_eq!(
+            local.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["500-claude", "1000-claude"]
+        );
+        assert!(local[0].1.closed);
+        assert_eq!(local[1].1.task.as_deref(), Some("auth"));
 
         // `load_all` returns every record across directories, newest first by `updated_at`.
         let all = store.load_all();

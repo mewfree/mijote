@@ -103,7 +103,7 @@ Crate, =Makefile=, =readme.org=, =project.org=, and scripted VHS demo (=demo.tap
 Stdio ACP client (=src/agent/acp.rs=: initialize, session/new, prompt streaming, cancel, permissions, elicitation, native steering), pinned npm adapter install (=src/agent/install.rs= for Claude Code & Codex; native =agy acp=), and fast local install/login badges in the agent picker.
 
 ** DONE Session persistence and startup defaults
-Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopen, fresh cwd session on startup using the last-used agent (=last-agent=), direct picker / auto-spawn when empty, and per-project prompt history (=sessions/history/=).
+Atomic JSON session records under =$MIJOTE_HOME/sessions/=, =--resume= reopens the latest session for the current directory (older sessions via =leader + h=), fresh cwd session on startup using the last-used agent (=last-agent=), direct picker / auto-spawn when empty, and per-project prompt history (=sessions/history/=).
 
 ** DONE ACP: resume agent context and lazy restore
 Persisted ACP =session_id= in =store::Record=, capability-negotiated =session/resume= (preferred, no replay) and =session/load= with fallback to =session/new=, lazy =Status::Dormant= restore that spawns workers on first prompt/wake, and in-place reconnect on failed sessions.

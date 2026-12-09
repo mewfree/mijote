@@ -19,7 +19,7 @@ use agent::acp::{AcpClient, ElicitationResponse, Event, FieldKind, StopReason};
 #[derive(Parser)]
 #[command(name = "mijote", version, about)]
 struct Cli {
-    /// Reopen saved sessions for the current directory instead of starting a new one
+    /// Reopen the most recent saved session for the current directory instead of starting a new one
     #[arg(short, long)]
     resume: bool,
     /// Default ACP session mode for new sessions (e.g. default, plan, acceptEdits, auto)
@@ -33,7 +33,7 @@ struct Cli {
 enum Command {
     /// Open the TUI (default)
     Tui {
-        /// Reopen saved sessions for the current directory instead of starting a new one
+        /// Reopen the most recent saved session for the current directory instead of starting a new one
         #[arg(short, long)]
         resume: bool,
         /// Default ACP session mode for new sessions (e.g. default, plan, acceptEdits, auto)
