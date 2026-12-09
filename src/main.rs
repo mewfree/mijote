@@ -3,6 +3,7 @@ mod app;
 mod clipboard;
 mod editor;
 mod files;
+mod git_status;
 mod selection;
 mod session;
 mod store;
@@ -395,6 +396,7 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
     } else {
         app.open_default_session();
     }
+    app.start_status_poller();
     let mut terminal = ratatui::init();
     // Without the kitty protocol Shift+Enter is indistinguishable from Enter.
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
@@ -758,6 +760,7 @@ mod tests {
             task: None,
             closed: false,
             updated_at: None,
+            pr: None,
         };
         store.save("1-claude", &rec).unwrap();
 

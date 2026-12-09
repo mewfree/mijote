@@ -1,8 +1,8 @@
 //! TUI application state and key handling. No rendering here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,10 @@ use crate::agent::{self, AgentSpec};
 use crate::clipboard::ClipboardImage;
 use crate::editor::Editor;
 use crate::files::{self, FileMatch, ImageAttachment};
+use crate::git_status::{BranchStatus, BranchTarget, PrInfo, StatusPoller, GH_POLL_INTERVAL};
 use crate::selection::Selection;
 use crate::session::{Entry, Msg, QueuedPrompt, Session, Status, SubmitOutcome, UiMsg};
-use crate::store::Store;
+use crate::store::{Store, UiPrefs};
 use crate::ui::{self, Region};
 use crate::worktree::Worktree;
 
@@ -25,6 +26,8 @@ use crate::worktree::Worktree;
 pub enum Mode {
     Normal,
     Insert,
+    /// Navigating the collapsible left session sidebar.
+    Sidebar,
     Picker,
     /// Choosing a model for the current session.
     Model,
@@ -46,6 +49,33 @@ pub enum Mode {
     Search,
     /// Context window & token usage breakdown modal for the current session.
     Usage,
+}
+
+/// One selectable entry in the left session sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarItem {
+    /// Open session (`index` into `App::sessions`).
+    Active(usize),
+    /// Archived / closed saved session (`index` into `App::sidebar_recent`).
+    Recent(usize),
+}
+
+/// Action triggered by clicking a region inside the left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarHitAction {
+    ToggleScope,
+    Active(usize),
+    Recent(String),
+}
+
+/// Click target recorded by `ui::render` for the left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHit {
+    pub x_start: u16,
+    pub x_end: u16,
+    pub y_start: u16,
+    pub y_end: u16,
+    pub action: SidebarHitAction,
 }
 
 /// One saved session record displayed in `Mode::History`.
@@ -350,6 +380,12 @@ pub fn session_slash_commands(session: &Session) -> Vec<SlashCommandEntry> {
             input_hint: None,
             local: true,
         },
+        SlashCommandEntry {
+            name: "sidebar".to_string(),
+            description: "Toggle or configure session sidebar".to_string(),
+            input_hint: Some("[show|hide|repo|all]".to_string()),
+            local: true,
+        },
     ];
     for cmd in &session.commands {
         if out
@@ -566,6 +602,29 @@ pub struct App {
     pub history_cursor: usize,
     /// When `false`, `Mode::History` filters to `self.cwd`; when `true`, shows all directories.
     pub history_all_dirs: bool,
+    /// Whether the left session sidebar is shown (persisted in `UiPrefs`).
+    pub sidebar_visible: bool,
+    /// When `false`, sidebar filters to the current repo/dir; when `true`, shows all repos.
+    pub sidebar_all_repos: bool,
+    /// Highlighted row index into `sidebar_items()` while `Mode::Sidebar` is active.
+    pub sidebar_cursor: usize,
+    /// Vertical scroll offset (in rendered rows) inside the left sidebar.
+    pub sidebar_scroll: Cell<u16>,
+    /// Largest useful `sidebar_scroll`, reported by the last render.
+    pub sidebar_max_scroll: Cell<u16>,
+    /// Saved (non-open) session records shown in the sidebar's Recent section.
+    pub sidebar_recent: Vec<HistoryEntry>,
+    /// Live local git + GitHub PR status per session key.
+    pub branch_statuses: HashMap<String, BranchStatus>,
+    /// Clickable rows/buttons recorded during the last sidebar render.
+    pub sidebar_hits: RefCell<Vec<SidebarHit>>,
+    /// Memoized `store::project_root` per directory so repo-scoping never
+    /// re-runs `git` during renders.
+    repo_root_cache: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Background git & `gh` PR poller (started only by the live TUI).
+    status_poller: Option<StatusPoller>,
+    /// Next scheduled automatic git/PR status refresh.
+    next_status_poll: Option<Instant>,
     /// Lines scrolled up from the bottom of the transcript (0 = follow).
     pub scroll: u16,
     /// Largest useful `scroll`, reported by the last render so scrolling
@@ -634,7 +693,10 @@ impl App {
     pub fn new(cwd: PathBuf, worktrees_root: PathBuf, store: Store, ui_tx: Sender<Msg>) -> Self {
         let project = crate::store::project_root(&cwd);
         let history = store.load_history(&project);
-        Self {
+        let ui_prefs = store.load_ui_prefs();
+        let mut repo_root_cache = HashMap::new();
+        repo_root_cache.insert(cwd.clone(), project.clone());
+        let mut app = Self {
             sessions: Vec::new(),
             selected: 0,
             mode: Mode::Normal,
@@ -670,6 +732,17 @@ impl App {
             history_searching: false,
             history_cursor: 0,
             history_all_dirs: false,
+            sidebar_visible: ui_prefs.sidebar_visible,
+            sidebar_all_repos: ui_prefs.sidebar_all_repos,
+            sidebar_cursor: 0,
+            sidebar_scroll: Cell::new(0),
+            sidebar_max_scroll: Cell::new(0),
+            sidebar_recent: Vec::new(),
+            branch_statuses: HashMap::new(),
+            sidebar_hits: RefCell::new(Vec::new()),
+            repo_root_cache: RefCell::new(repo_root_cache),
+            status_poller: None,
+            next_status_poll: None,
             scroll: 0,
             max_scroll: Cell::new(u16::MAX),
             transcript_height: Cell::new(20),
@@ -700,7 +773,9 @@ impl App {
             store,
             ui_tx,
             next_id: 0,
-        }
+        };
+        app.refresh_sidebar_recent();
+        app
     }
 
     pub fn cwd(&self) -> &std::path::Path {
@@ -752,8 +827,8 @@ impl App {
             .map(|n| n.text.as_str())
     }
 
-    /// Periodic housekeeping called from the event loop (expires old notices
-    /// and reveals the delayed leader which-key popup).
+    /// Periodic housekeeping called from the event loop (expires old notices,
+    /// reveals the delayed leader which-key popup, and drains git/PR status updates).
     pub fn tick(&mut self) {
         let now = Instant::now();
         if self.notice.as_ref().is_some_and(|n| now >= n.expires_at) {
@@ -762,6 +837,16 @@ impl App {
         if self.leader && self.leader_due.is_some_and(|due| now >= due) {
             self.leader_due = None;
             self.leader_hint = true;
+        }
+        if let Some(snap) = self
+            .status_poller
+            .as_ref()
+            .and_then(StatusPoller::try_recv_latest)
+        {
+            self.apply_branch_statuses(snap.statuses);
+        }
+        if self.status_poller.is_some() && self.next_status_poll.is_some_and(|due| now >= due) {
+            self.request_status_poll(false);
         }
     }
 
@@ -790,6 +875,8 @@ impl App {
             if closed.worktree_removed {
                 self.store.clear_worktree(&closed.key);
             }
+            self.refresh_sidebar_recent();
+            self.request_status_poll(false);
             self.set_message(closed.message);
             return;
         }
@@ -829,6 +916,9 @@ impl App {
         }
         if settled || auto_dispatched || is_ready {
             self.persist(msg.session);
+        }
+        if is_turn_done {
+            self.request_status_poll(false);
         }
         if auto_dispatched {
             let _ = self.store.save_last_agent(agent);
@@ -912,6 +1002,8 @@ impl App {
                 self.history.drain(..excess);
             }
         }
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
     }
 
     pub fn open_session(&mut self, spec: &'static AgentSpec, isolated: bool) {
@@ -945,6 +1037,8 @@ impl App {
         self.clear_search();
         self.clear_completions();
         self.mode = Mode::Insert;
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
     }
 
     /// Agent to open on startup: the one used in the previous conversation
@@ -1021,10 +1115,11 @@ impl App {
             }
             return;
         }
-        if matches!(self.mode, Mode::Normal | Mode::Insert)
+        if matches!(self.mode, Mode::Normal | Mode::Insert | Mode::Sidebar)
             && !self.sessions.is_empty()
             && (ctrl && key.code == KeyCode::Char('a')
-                || self.mode == Mode::Normal && key.code == KeyCode::Char(' '))
+                || matches!(self.mode, Mode::Normal | Mode::Sidebar)
+                    && key.code == KeyCode::Char(' '))
         {
             self.enter_leader();
             return;
@@ -1049,6 +1144,7 @@ impl App {
         match self.mode {
             Mode::Normal => self.handle_normal(key),
             Mode::Insert => self.handle_insert(key),
+            Mode::Sidebar => self.handle_sidebar(key),
             Mode::Picker => self.handle_picker(key),
             Mode::Model => self.handle_model(key),
             Mode::Effort => self.handle_effort(key),
@@ -1374,6 +1470,7 @@ impl App {
         let thumb_rows = ui::thumb_height(self);
         let region = ui::locate(
             area,
+            self.sidebar_visible,
             self.input.line_count(),
             queue_rows,
             thumb_rows,
@@ -1381,6 +1478,18 @@ impl App {
             ev.row,
         );
         match ev.kind {
+            MouseEventKind::ScrollUp if region == Region::Sidebar => {
+                self.sidebar_scroll
+                    .set(self.sidebar_scroll.get().saturating_sub(3));
+            }
+            MouseEventKind::ScrollDown if region == Region::Sidebar => {
+                let next = self
+                    .sidebar_scroll
+                    .get()
+                    .saturating_add(3)
+                    .min(self.sidebar_max_scroll.get());
+                self.sidebar_scroll.set(next);
+            }
             MouseEventKind::ScrollUp if region != Region::Other => self.scroll_up(3),
             MouseEventKind::ScrollDown if region != Region::Other => {
                 self.scroll = self.scroll.saturating_sub(3)
@@ -1389,7 +1498,29 @@ impl App {
                 self.clear_leader();
                 self.selection = None;
                 match region {
+                    Region::Sidebar => {
+                        let hit = self.sidebar_hits.borrow().iter().find_map(|h| {
+                            (ev.column >= h.x_start
+                                && ev.column < h.x_end
+                                && ev.row >= h.y_start
+                                && ev.row < h.y_end)
+                                .then(|| h.action.clone())
+                        });
+                        match hit {
+                            Some(SidebarHitAction::ToggleScope) => self.toggle_sidebar_scope(),
+                            Some(SidebarHitAction::Active(si)) => {
+                                self.switch_to(si);
+                            }
+                            Some(SidebarHitAction::Recent(key)) => {
+                                self.reopen_session_by_key(&key);
+                            }
+                            None => self.focus_sidebar(),
+                        }
+                    }
                     Region::Transcript => {
+                        if self.mode == Mode::Sidebar {
+                            self.mode = Mode::Normal;
+                        }
                         self.selection = self.content_pos(area, ev).map(Selection::new)
                     }
                     Region::Input if !self.sessions.is_empty() => {
@@ -1404,8 +1535,13 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                 // Dragging past an edge scrolls, so a selection can grow
                 // beyond one screen.
-                let view =
-                    ui::transcript_area(area, self.input.line_count(), queue_rows, thumb_rows);
+                let view = ui::transcript_area(
+                    area,
+                    self.sidebar_visible,
+                    self.input.line_count(),
+                    queue_rows,
+                    thumb_rows,
+                );
                 if ev.row < view.y {
                     self.scroll_up(1);
                 } else if ev.row >= view.bottom() {
@@ -1446,7 +1582,13 @@ impl App {
     fn content_pos(&self, area: Rect, ev: MouseEvent) -> Option<(usize, u16)> {
         let queue_rows = self.current().map_or(0, ui::queue_height);
         let thumb_rows = ui::thumb_height(self);
-        let view = ui::transcript_area(area, self.input.line_count(), queue_rows, thumb_rows);
+        let view = ui::transcript_area(
+            area,
+            self.sidebar_visible,
+            self.input.line_count(),
+            queue_rows,
+            thumb_rows,
+        );
         if view.height == 0 || view.width == 0 {
             return None;
         }
@@ -2185,6 +2327,8 @@ impl App {
             KeyCode::Char('r') => self.open_rename(self.selected, Mode::Normal),
             KeyCode::Char('T') => self.open_task(self.selected, Mode::Normal),
             KeyCode::Char('h') => self.open_history(),
+            KeyCode::Char('b') => self.toggle_sidebar(),
+            KeyCode::Char('B') => self.focus_sidebar(),
             KeyCode::Char('M') => self.open_models(),
             KeyCode::Char('e') => self.open_effort(),
             KeyCode::Char('o') => self.open_session_mode(),
@@ -2747,6 +2891,7 @@ impl App {
             || self.slash_mode(&text)
             || self.slash_task(&text)
             || self.slash_history(&text)
+            || self.slash_sidebar(&text)
         {
             self.history_nav = None;
             self.input.clear();
@@ -3461,6 +3606,385 @@ impl App {
         false
     }
 
+    /// Handle `/sidebar [show|hide|focus|repo|all|refresh]` locally.
+    fn slash_sidebar(&mut self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("/sidebar") else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "toggle" => self.toggle_sidebar(),
+            "show" | "on" => {
+                if !self.sidebar_visible {
+                    self.toggle_sidebar();
+                } else {
+                    self.set_message("sidebar already visible");
+                }
+            }
+            "hide" | "off" => {
+                if self.sidebar_visible {
+                    self.toggle_sidebar();
+                } else {
+                    self.set_message("sidebar already hidden");
+                }
+            }
+            "focus" => self.focus_sidebar(),
+            "all" => {
+                if !self.sidebar_all_repos {
+                    self.toggle_sidebar_scope();
+                } else {
+                    self.set_message("sidebar: all repos");
+                }
+            }
+            "repo" | "local" => {
+                if self.sidebar_all_repos {
+                    self.toggle_sidebar_scope();
+                } else {
+                    self.set_message("sidebar: current repo");
+                }
+            }
+            "refresh" | "sync" => {
+                self.refresh_sidebar_recent();
+                self.request_status_poll(true);
+                self.set_message("refreshing git & PR status…");
+            }
+            _ => {
+                self.set_message("usage: /sidebar [show|hide|focus|repo|all|refresh]");
+            }
+        }
+        true
+    }
+
+    /// Spawn the background git & `gh` PR poller (called by the live TUI).
+    pub fn start_status_poller(&mut self) {
+        if self.status_poller.is_none() {
+            self.status_poller = Some(StatusPoller::spawn());
+        }
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
+    }
+
+    /// Ask the background poller to refresh git and GitHub PR status for open
+    /// and recent sessions. No-op when the poller has not been started.
+    pub fn request_status_poll(&mut self, force_gh: bool) {
+        let Some(poller) = &self.status_poller else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for s in &self.sessions {
+            let cwd = s
+                .origin_cwd()
+                .map_or_else(|| self.cwd.clone(), Path::to_path_buf);
+            let repo_root = s
+                .worktree
+                .as_ref()
+                .map(|w| w.repo().to_path_buf())
+                .or_else(|| Some(self.cached_repo_root(&cwd)));
+            targets.push(BranchTarget {
+                session_key: s.key.clone(),
+                cwd,
+                repo_root,
+                worktree_path: s.worktree.as_ref().map(|w| w.path.clone()),
+                branch: s.worktree.as_ref().map(|w| w.branch.clone()),
+                base: s.worktree.as_ref().map(|w| w.base().to_string()),
+                cached_pr: s
+                    .pr
+                    .clone()
+                    .or_else(|| self.branch_statuses.get(&s.key).and_then(|b| b.pr.clone())),
+            });
+        }
+        for idx in self.sidebar_recent_indices() {
+            if let Some(item) = self.sidebar_recent.get(idx) {
+                let rec = &item.record;
+                let repo_root = rec
+                    .worktree
+                    .as_ref()
+                    .map(|w| w.repo().to_path_buf())
+                    .or_else(|| Some(self.cached_repo_root(&rec.cwd)));
+                targets.push(BranchTarget {
+                    session_key: item.key.clone(),
+                    cwd: rec.cwd.clone(),
+                    repo_root,
+                    worktree_path: rec.worktree.as_ref().map(|w| w.path.clone()),
+                    branch: rec.worktree.as_ref().map(|w| w.branch.clone()),
+                    base: rec.worktree.as_ref().map(|w| w.base().to_string()),
+                    cached_pr: rec.pr.clone().or_else(|| {
+                        self.branch_statuses
+                            .get(&item.key)
+                            .and_then(|b| b.pr.clone())
+                    }),
+                });
+            }
+        }
+        poller.request(targets, force_gh);
+        self.next_status_poll = Some(Instant::now() + GH_POLL_INTERVAL);
+    }
+
+    /// Merge refreshed git/PR statuses into `App` and persist newly discovered
+    /// PR metadata onto session records so history entries keep PR badges even
+    /// after worktree cleanup.
+    pub fn apply_branch_statuses(&mut self, statuses: HashMap<String, BranchStatus>) {
+        for (key, st) in statuses {
+            if let Some(pr) = &st.pr {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.key == key) {
+                    if s.pr.as_ref() != Some(pr) {
+                        s.pr = Some(pr.clone());
+                        if s.has_content() {
+                            self.store.update_pr(&key, pr);
+                        }
+                    }
+                } else {
+                    if let Some(item) = self.sidebar_recent.iter_mut().find(|i| i.key == key) {
+                        if item.record.pr.as_ref() != Some(pr) {
+                            item.record.pr = Some(pr.clone());
+                            self.store.update_pr(&key, pr);
+                        }
+                    }
+                }
+            }
+            self.branch_statuses.insert(key, st);
+        }
+    }
+
+    /// Effective GitHub PR metadata for a session key (live polled data takes
+    /// precedence over persisted fallback).
+    pub fn session_pr<'a>(&'a self, key: &str, fallback: Option<&'a PrInfo>) -> Option<&'a PrInfo> {
+        self.branch_statuses
+            .get(key)
+            .and_then(|b| b.pr.as_ref())
+            .or(fallback)
+    }
+
+    fn cached_repo_root(&self, dir: &Path) -> PathBuf {
+        if let Some(cached) = self.repo_root_cache.borrow().get(dir) {
+            return cached.clone();
+        }
+        let root = crate::store::project_root(dir);
+        self.repo_root_cache
+            .borrow_mut()
+            .insert(dir.to_path_buf(), root.clone());
+        root
+    }
+
+    /// Whether a session with directory `cwd` / optional `worktree` belongs to
+    /// the same repository/project as the current working directory.
+    pub fn is_in_current_repo(&self, cwd: &Path, worktree: Option<&Worktree>) -> bool {
+        if cwd == self.cwd {
+            return true;
+        }
+        if let Some(wt) = worktree {
+            let wt_repo = self.cached_repo_root(wt.repo());
+            if wt_repo == self.project {
+                return true;
+            }
+        }
+        self.cached_repo_root(cwd) == self.project
+    }
+
+    fn save_ui_prefs(&self) {
+        let prefs = UiPrefs {
+            sidebar_visible: self.sidebar_visible,
+            sidebar_all_repos: self.sidebar_all_repos,
+        };
+        let _ = self.store.save_ui_prefs(&prefs);
+    }
+
+    /// Reload recent (non-open) saved sessions for the left sidebar.
+    pub fn refresh_sidebar_recent(&mut self) {
+        let open_keys: HashSet<&str> = self.sessions.iter().map(|s| s.key.as_str()).collect();
+        self.sidebar_recent = self
+            .store
+            .load_all()
+            .into_iter()
+            .filter(|(key, _)| !open_keys.contains(key.as_str()))
+            .map(|(key, record)| {
+                let preview = record_preview(&record.entries);
+                HistoryEntry {
+                    key,
+                    record,
+                    is_open: false,
+                    preview,
+                }
+            })
+            .collect();
+        self.clamp_sidebar_cursor();
+    }
+
+    /// Active sessions to display in the sidebar (grouped by task like the
+    /// switcher, filtered by repo scope while always keeping the selected session).
+    pub fn sidebar_active_order(&self) -> Vec<usize> {
+        self.switcher_order()
+            .into_iter()
+            .filter(|&si| {
+                if self.sidebar_all_repos || si == self.selected {
+                    return true;
+                }
+                let s = &self.sessions[si];
+                let cwd = s.origin_cwd().unwrap_or(&self.cwd);
+                self.is_in_current_repo(cwd, s.worktree.as_ref())
+            })
+            .collect()
+    }
+
+    /// Recent (archived/closed) saved session indices to display in the sidebar.
+    pub fn sidebar_recent_indices(&self) -> Vec<usize> {
+        const SIDEBAR_RECENT_LIMIT: usize = 25;
+        self.sidebar_recent
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                self.sidebar_all_repos
+                    || self.is_in_current_repo(&item.record.cwd, item.record.worktree.as_ref())
+            })
+            .take(SIDEBAR_RECENT_LIMIT)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Ordered selectable items in the left sidebar (active sessions, then recent).
+    pub fn sidebar_items(&self) -> Vec<SidebarItem> {
+        let mut out: Vec<SidebarItem> = self
+            .sidebar_active_order()
+            .into_iter()
+            .map(SidebarItem::Active)
+            .collect();
+        out.extend(
+            self.sidebar_recent_indices()
+                .into_iter()
+                .map(SidebarItem::Recent),
+        );
+        out
+    }
+
+    fn clamp_sidebar_cursor(&mut self) {
+        let n = self.sidebar_items().len();
+        if n == 0 {
+            self.sidebar_cursor = 0;
+        } else {
+            self.sidebar_cursor = self.sidebar_cursor.min(n - 1);
+        }
+    }
+
+    /// Toggle visibility of the left sidebar and persist the user's preference.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_visible = !self.sidebar_visible;
+        if !self.sidebar_visible && self.mode == Mode::Sidebar {
+            self.mode = Mode::Normal;
+        }
+        self.save_ui_prefs();
+        if self.sidebar_visible {
+            self.refresh_sidebar_recent();
+            self.request_status_poll(false);
+            self.set_message("sidebar shown");
+        } else {
+            self.set_message("sidebar hidden");
+        }
+    }
+
+    /// Toggle sidebar scope between current repo and all repos and persist it.
+    pub fn toggle_sidebar_scope(&mut self) {
+        self.sidebar_all_repos = !self.sidebar_all_repos;
+        self.save_ui_prefs();
+        self.sidebar_scroll.set(0);
+        self.clamp_sidebar_cursor();
+        self.request_status_poll(false);
+        self.set_message(if self.sidebar_all_repos {
+            "sidebar: all repos"
+        } else {
+            "sidebar: current repo"
+        });
+    }
+
+    /// Focus the left sidebar for keyboard navigation (showing it if hidden).
+    pub fn focus_sidebar(&mut self) {
+        if !self.sidebar_visible {
+            self.sidebar_visible = true;
+            self.save_ui_prefs();
+        }
+        self.refresh_sidebar_recent();
+        let items = self.sidebar_items();
+        self.sidebar_cursor = items
+            .iter()
+            .position(|it| matches!(it, SidebarItem::Active(si) if *si == self.selected))
+            .unwrap_or(0);
+        self.mode = Mode::Sidebar;
+    }
+
+    fn handle_sidebar(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let items = self.sidebar_items();
+        let n = items.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('b') if !ctrl => self.toggle_sidebar(),
+            KeyCode::Tab => self.toggle_sidebar_scope(),
+            KeyCode::Char('r' | 'R') if !ctrl => {
+                self.refresh_sidebar_recent();
+                self.request_status_poll(true);
+                self.set_message("refreshing git & PR status…");
+            }
+            KeyCode::Char('n') if !ctrl => self.open_picker(true),
+            KeyCode::Char('N') if !ctrl => self.open_picker(false),
+            KeyCode::Char('?') if !ctrl => self.mode = Mode::Help,
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && n > 0 => {
+                self.sidebar_cursor = (self.sidebar_cursor + 1) % n;
+            }
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && n > 0 => {
+                self.sidebar_cursor = (self.sidebar_cursor + n - 1) % n;
+            }
+            KeyCode::Char('n') if ctrl && n > 0 => {
+                self.sidebar_cursor = (self.sidebar_cursor + 1) % n;
+            }
+            KeyCode::Char('p') if ctrl && n > 0 => {
+                self.sidebar_cursor = (self.sidebar_cursor + n - 1) % n;
+            }
+            KeyCode::Char('g') | KeyCode::Home if !ctrl && n > 0 => {
+                self.sidebar_cursor = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End if !ctrl && n > 0 => {
+                self.sidebar_cursor = n - 1;
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if !ctrl => {
+                match items.get(self.sidebar_cursor) {
+                    Some(SidebarItem::Active(si)) => {
+                        self.switch_to(*si);
+                    }
+                    Some(SidebarItem::Recent(ri)) => {
+                        if let Some(key) = self.sidebar_recent.get(*ri).map(|e| e.key.clone()) {
+                            self.reopen_session_by_key(&key);
+                        }
+                    }
+                    None => {
+                        self.mode = Mode::Normal;
+                    }
+                }
+            }
+            KeyCode::Char('d' | 'x') | KeyCode::Delete if !ctrl => {
+                match items.get(self.sidebar_cursor) {
+                    Some(SidebarItem::Active(si)) => {
+                        self.switch_to(*si);
+                        self.request_close();
+                    }
+                    Some(SidebarItem::Recent(ri)) => {
+                        if let Some(key) = self.sidebar_recent.get(*ri).map(|e| e.key.clone()) {
+                            self.store.remove(&key);
+                            self.branch_statuses.remove(&key);
+                            self.refresh_sidebar_recent();
+                            self.set_message("deleted saved session");
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Distinct existing task names across open sessions, in order of first appearance.
     pub fn existing_tasks(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -3718,7 +4242,9 @@ impl App {
         }
         let key = item.key.clone();
         self.store.remove(&key);
+        self.branch_statuses.remove(&key);
         self.reload_history(false);
+        self.refresh_sidebar_recent();
         self.set_message("deleted saved session");
     }
 
@@ -3729,7 +4255,11 @@ impl App {
         let Some(item) = self.history_items.get(idx).cloned() else {
             return;
         };
-        if let Some(pos) = self.sessions.iter().position(|s| s.key == item.key) {
+        self.reopen_record(item.key, item.record);
+    }
+
+    fn reopen_session_by_key(&mut self, key: &str) {
+        if let Some(pos) = self.sessions.iter().position(|s| s.key == key) {
             self.history_searching = false;
             self.switch_to(pos);
             self.set_message(format!(
@@ -3738,13 +4268,37 @@ impl App {
             ));
             return;
         }
-        let Some(spec) = agent::find(&item.record.agent) else {
-            self.set_message(format!("unknown agent `{}`", item.record.agent));
+        let found = self
+            .sidebar_recent
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (e.key.clone(), e.record.clone()))
+            .or_else(|| self.store.load_all().into_iter().find(|(k, _)| k == key));
+        let Some((k, rec)) = found else {
+            self.refresh_sidebar_recent();
+            self.set_message("saved session no longer exists");
+            return;
+        };
+        self.reopen_record(k, rec);
+    }
+
+    fn reopen_record(&mut self, key: String, record: crate::store::Record) {
+        if let Some(pos) = self.sessions.iter().position(|s| s.key == key) {
+            self.history_searching = false;
+            self.switch_to(pos);
+            self.set_message(format!(
+                "switched to {}",
+                self.sessions[pos].display_title()
+            ));
+            return;
+        }
+        let Some(spec) = agent::find(&record.agent) else {
+            self.set_message(format!("unknown agent `{}`", record.agent));
             return;
         };
         let mut notices = Vec::new();
-        let origin_cwd = item.record.cwd.clone();
-        let worktree = match item.record.worktree.clone() {
+        let origin_cwd = record.cwd.clone();
+        let worktree = match record.worktree.clone() {
             Some(w) if w.path.is_dir() => Some(w),
             Some(w) => {
                 let fallback_desc = if origin_cwd.is_dir() {
@@ -3770,11 +4324,11 @@ impl App {
         self.next_id += 1;
         let mut s = Session::restored(
             id,
-            item.key,
+            key,
             spec,
             self.cwd.clone(),
             worktree,
-            item.record,
+            record,
             self.ui_tx.clone(),
         );
         for note in notices {
@@ -3790,6 +4344,8 @@ impl App {
         self.persist(id);
         self.history_searching = false;
         self.mode = Mode::Normal;
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
         self.set_message(format!("reopened {title}"));
     }
     fn open_picker(&mut self, isolated: bool) {
@@ -3886,6 +4442,8 @@ impl App {
         if self.sessions.is_empty() {
             self.mode = Mode::Normal;
         }
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
         self.set_message(format!("closing {}…", s.display_title()));
         s.close(self.ui_tx.clone());
     }
@@ -5058,6 +5616,7 @@ mod tests {
                     task: None,
                     closed: false,
                     updated_at: None,
+                    pr: None,
                 },
             )
             .unwrap();
@@ -5697,7 +6256,7 @@ mod tests {
                 .iter()
                 .map(|m| m.command.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["model", "effort", "mode", "task", "history"]
+            vec!["model", "effort", "mode", "task", "history", "sidebar"]
         );
 
         // Live `available_commands_update` refreshes the open popup and deduplicates `/model`.
@@ -5734,6 +6293,7 @@ mod tests {
                 ("mode", true),
                 ("task", true),
                 ("history", true),
+                ("sidebar", true),
                 ("review", false),
                 ("web", false),
             ]
@@ -6057,6 +6617,7 @@ mod tests {
                     task: None,
                     closed: false,
                     updated_at: None,
+                    pr: None,
                 },
             )
             .unwrap();
@@ -6405,6 +6966,7 @@ mod tests {
                     task: None,
                     closed: false,
                     updated_at: None,
+                    pr: None,
                 },
             )
             .unwrap();
@@ -6476,6 +7038,7 @@ mod tests {
                 task: None,
                 closed,
                 updated_at: Some(updated_at),
+                pr: None,
             }
         };
 
@@ -6620,6 +7183,7 @@ mod tests {
                     task: Some("billing".into()),
                     closed: true,
                     updated_at: Some(2_000),
+                    pr: None,
                 },
             )
             .unwrap();
@@ -6723,6 +7287,7 @@ mod tests {
                         task: Some(task.into()),
                         closed: true,
                         updated_at: Some(ts),
+                        pr: None,
                     },
                 )
                 .unwrap();
@@ -6784,6 +7349,174 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(store.load_all().len(), 2);
         app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn sidebar_visibility_and_scope_default_and_persist_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+
+        // Visible by default, scoped to current repo.
+        assert!(app.sidebar_visible);
+        assert!(!app.sidebar_all_repos);
+
+        let (mut s, _) = Session::detached(0, agent::find("claude").unwrap());
+        s.status = Status::Idle;
+        app.sessions.push(s);
+
+        // `leader + b` hides the sidebar and persists the preference.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(!app.sidebar_visible);
+
+        // A fresh App instance restores the hidden preference.
+        let (tx2, _rx2) = mpsc::channel();
+        let mut app2 = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx2);
+        assert!(!app2.sidebar_visible);
+        let (mut s2, _) = Session::detached(0, agent::find("claude").unwrap());
+        s2.status = Status::Idle;
+        app2.sessions.push(s2);
+
+        // `/sidebar show` and `/sidebar all` update and persist both preferences.
+        app2.mode = Mode::Insert;
+        type_keys(&mut app2, "/sidebar show");
+        app2.handle_key(key(KeyCode::Enter));
+        assert!(app2.sidebar_visible);
+
+        type_keys(&mut app2, "/sidebar all");
+        app2.handle_key(key(KeyCode::Enter));
+        assert!(app2.sidebar_all_repos);
+
+        let (tx3, _rx3) = mpsc::channel();
+        let app3 = App::new(cwd, dir.path().join("wt"), store, tx3);
+        assert!(app3.sidebar_visible);
+        assert!(app3.sidebar_all_repos);
+    }
+
+    #[test]
+    fn sidebar_keyboard_navigation_scopes_reopens_deletes_and_applies_pr_status() {
+        use crate::git_status::{ChecksState, PrState, ReviewState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo-a");
+        let other = dir.path().join("repo-b");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+
+        store
+            .save(
+                "1000-claude",
+                &crate::store::Record {
+                    agent: "claude".into(),
+                    cwd: cwd.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("fix retry loop".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("local-rec".into()),
+                    session_id: Some("acp-1".into()),
+                    task: None,
+                    closed: true,
+                    updated_at: Some(2_000),
+                    pr: None,
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                "2000-codex",
+                &crate::store::Record {
+                    agent: "codex".into(),
+                    cwd: other.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("billing work".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("other-rec".into()),
+                    session_id: Some("acp-2".into()),
+                    task: None,
+                    closed: true,
+                    updated_at: Some(3_000),
+                    pr: None,
+                },
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+        let (mut active, _) = Session::detached(0, agent::find("claude").unwrap());
+        active.key = "3000-claude".into();
+        active.label = Some("active-one".into());
+        active.status = Status::Idle;
+        app.sessions.push(active);
+        app.next_id = 1;
+        app.refresh_sidebar_recent();
+
+        // In default `[repo]` scope, only active + local-rec appear (not other-rec).
+        assert_eq!(app.sidebar_items().len(), 2);
+
+        // `leader + B` focuses the sidebar on the current active session.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('B')));
+        assert_eq!(app.mode, Mode::Sidebar);
+        assert_eq!(app.sidebar_cursor, 0);
+
+        // `Tab` switches to `[all]` scope, revealing `other-rec`.
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.sidebar_all_repos);
+        assert_eq!(app.sidebar_items().len(), 3);
+
+        // Navigate down to `other-rec` (index 1, newest recent) and reopen via Enter.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.sidebar_cursor, 1);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sessions.len(), 2);
+        assert_eq!(
+            app.sessions[app.selected].label.as_deref(),
+            Some("other-rec")
+        );
+
+        // Applying polled branch status attaches PR info to open & recent records and persists.
+        let pr = PrInfo {
+            number: 42,
+            state: PrState::Merged,
+            review: Some(ReviewState::Approved),
+            checks: Some(ChecksState::Passing),
+            url: Some("https://github.com/org/repo/pull/42".into()),
+            title: Some("Fix retry".into()),
+        };
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "1000-claude".into(),
+            BranchStatus {
+                branch: Some("mijote/claude-1".into()),
+                merged_locally: true,
+                dirty: false,
+                commits_ahead: 0,
+                pr: Some(pr.clone()),
+            },
+        );
+        app.apply_branch_statuses(statuses);
+        assert_eq!(app.session_pr("1000-claude", None), Some(&pr));
+        let persisted = store.load(&cwd);
+        assert_eq!(persisted[0].1.pr.as_ref(), Some(&pr));
+
+        // Focus sidebar, jump to `local-rec` with `G`, and delete it with `x`.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('B')));
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(store.load(&cwd).is_empty());
+        app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Normal);
     }
 }

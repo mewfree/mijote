@@ -121,6 +121,14 @@ impl Worktree {
         unreachable!("unbounded loop returns or continues")
     }
 
+    pub fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     pub fn state(&self) -> Result<State, WorktreeError> {
         let dirty = !git(&self.path, &["status", "--porcelain"])?.is_empty();
         let range = format!("{}..{}", self.base, self.branch);

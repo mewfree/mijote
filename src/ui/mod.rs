@@ -26,7 +26,11 @@ pub use graphics::{KittyGraphics, ScreenThumb, DEFAULT_THUMB_COLS, THUMB_ROWS, T
 
 use crate::agent::acp::{CostInfo, ElicitationRequest, FieldKind, TokenUsage, ToolContent};
 use crate::agent::install::AgentStatus;
-use crate::app::{App, Confirm, FieldDraft, MentionPopup, Mode, QuestionDraft, SlashPopup};
+use crate::app::{
+    App, Confirm, FieldDraft, MentionPopup, Mode, QuestionDraft, SidebarHit, SidebarHitAction,
+    SidebarItem, SlashPopup,
+};
+use crate::git_status::{ChecksState, PrInfo, PrState, ReviewState};
 use crate::session::{CacheStatus, Entry, Session, SessionUsage, Status};
 
 /// A clickable markdown hyperlink on the current screen, in terminal cells.
@@ -55,6 +59,22 @@ const MAX_INPUT_ROWS: u16 = 6;
 const MAX_QUEUE_VISIBLE: usize = 3;
 const MAX_TOOL_DIFF_LINES: usize = 16;
 const MAX_TOOL_TEXT_LINES: usize = 10;
+const SIDEBAR_MIN_TERMINAL_WIDTH: u16 = 96;
+
+/// Width of the left session sidebar for a terminal of `area` (0 when hidden
+/// or when the terminal is too narrow to keep the transcript comfortable).
+pub fn sidebar_width(area: Rect, visible: bool) -> u16 {
+    if !visible || area.width < SIDEBAR_MIN_TERMINAL_WIDTH || area.height < 6 {
+        return 0;
+    }
+    if area.width >= 150 {
+        34
+    } else if area.width >= 120 {
+        30
+    } else {
+        26
+    }
+}
 
 /// Number of vertical rows reserved for the queued-messages tray above the
 /// prompt box (`0` when the session has no queued prompts).
@@ -75,9 +95,34 @@ pub fn thumb_height(app: &App) -> u16 {
     }
 }
 
-/// Screen areas: header, transcript, queued tray, prompt box, status bar.
-/// Shared by rendering and mouse hit-testing so they cannot drift apart.
-fn layout(area: Rect, input_lines: usize, queue_rows: u16, thumb_rows: u16) -> [Rect; 5] {
+struct ScreenLayout {
+    sidebar: Option<Rect>,
+    header: Rect,
+    transcript: Rect,
+    queue: Rect,
+    input: Rect,
+    status: Rect,
+}
+
+/// Screen areas: optional left sidebar, main column (header, transcript,
+/// queued tray, prompt box), and full-width bottom status bar. Shared by
+/// rendering and mouse hit-testing so they cannot drift apart.
+fn layout(
+    area: Rect,
+    sidebar_visible: bool,
+    input_lines: usize,
+    queue_rows: u16,
+    thumb_rows: u16,
+) -> ScreenLayout {
+    let [body, status] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(area);
+    let sw = sidebar_width(area, sidebar_visible);
+    let (sidebar, main) = if sw > 0 {
+        let [side, rest] =
+            Layout::horizontal([Constraint::Length(sw), Constraint::Min(1)]).areas(body);
+        (Some(side), rest)
+    } else {
+        (None, body)
+    };
     // The prompt box grows with the number of lines typed, up to a cap.
     let rows = (input_lines as u16).min(MAX_INPUT_ROWS);
     let thumbs = if thumb_rows > 0 && area.height >= rows + thumb_rows + 8 {
@@ -86,45 +131,62 @@ fn layout(area: Rect, input_lines: usize, queue_rows: u16, thumb_rows: u16) -> [
         0
     };
     let input_h = rows + thumbs + 2;
-    let max_queue = area.height.saturating_sub(input_h + 1 + 1 + 3);
+    let max_queue = main.height.saturating_sub(input_h + 1 + 3);
     let q = queue_rows.min(max_queue);
-    Layout::vertical([
+    let [header, transcript, queue, input] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(q),
         Constraint::Length(input_h),
-        Constraint::Length(1),
     ])
-    .areas(area)
+    .areas(main);
+    ScreenLayout {
+        sidebar,
+        header,
+        transcript,
+        queue,
+        input,
+        status,
+    }
 }
 
 /// What is under a mouse position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
+    Sidebar,
     Transcript,
     Input,
     Other,
 }
 
 /// The transcript's screen rectangle.
-pub fn transcript_area(area: Rect, input_lines: usize, queue_rows: u16, thumb_rows: u16) -> Rect {
-    layout(area, input_lines, queue_rows, thumb_rows)[1]
+pub fn transcript_area(
+    area: Rect,
+    sidebar_visible: bool,
+    input_lines: usize,
+    queue_rows: u16,
+    thumb_rows: u16,
+) -> Rect {
+    layout(area, sidebar_visible, input_lines, queue_rows, thumb_rows).transcript
 }
 
 /// Map a terminal cell to the region it falls in, for a terminal of `area`.
 pub fn locate(
     area: Rect,
+    sidebar_visible: bool,
     input_lines: usize,
     queue_rows: u16,
     thumb_rows: u16,
     col: u16,
     row: u16,
 ) -> Region {
-    let [_, transcript, _, input, _] = layout(area, input_lines, queue_rows, thumb_rows);
+    let l = layout(area, sidebar_visible, input_lines, queue_rows, thumb_rows);
     let at = |r: Rect| r.contains((col, row).into());
-    if at(transcript) {
+    if l.sidebar.is_some_and(at) {
+        Region::Sidebar
+    } else if at(l.transcript) {
         Region::Transcript
-    } else if at(input) {
+    } else if at(l.input) {
         Region::Input
     } else {
         Region::Other
@@ -133,18 +195,30 @@ pub fn locate(
 
 pub fn render(f: &mut Frame, app: &App) {
     app.cursor_pos.set(None);
+    app.visible_links.borrow_mut().clear();
     app.visible_thumbs.borrow_mut().clear();
+    app.sidebar_hits.borrow_mut().clear();
     let queue_rows = app.current().map_or(0, queue_height);
     let thumb_rows = thumb_height(app);
-    let [header, transcript, queue, input, status] =
-        layout(f.area(), app.input.line_count(), queue_rows, thumb_rows);
-    render_header(f, app, header);
-    render_transcript(f, app, transcript);
-    if queue.height > 0 {
-        render_queue(f, app, queue);
+    let l = layout(
+        f.area(),
+        app.sidebar_visible,
+        app.input.line_count(),
+        queue_rows,
+        thumb_rows,
+    );
+    if let Some(side) = l.sidebar {
+        render_sidebar(f, app, side);
     }
-    render_input(f, app, input);
-    render_status(f, app, status);
+    render_header(f, app, l.header);
+    render_transcript(f, app, l.transcript);
+    if l.queue.height > 0 {
+        render_queue(f, app, l.queue);
+    }
+    render_input(f, app, l.input);
+    render_status(f, app, l.status);
+    let input = l.input;
+    let status = l.status;
 
     let mut modal_open = false;
     if app.mode == Mode::Picker {
@@ -858,6 +932,504 @@ fn truncate_spans<'a>(spans: Vec<Span<'a>>, max_width: usize) -> Vec<Span<'a>> {
     out
 }
 
+fn pr_badge_span(pr: &PrInfo) -> Span<'static> {
+    let (label, style) = match pr.state {
+        PrState::Merged => (
+            format!("#{} merged", pr.number),
+            Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+        ),
+        PrState::Closed => (format!("#{} closed", pr.number), Style::new().fg(ERR)),
+        PrState::Draft => (format!("#{} draft", pr.number), Style::new().fg(WARN)),
+        PrState::Open => {
+            if pr.checks == Some(ChecksState::Failing)
+                || pr.review == Some(ReviewState::ChangesRequested)
+            {
+                (
+                    format!("#{} ✕", pr.number),
+                    Style::new().fg(ERR).add_modifier(Modifier::BOLD),
+                )
+            } else if pr.review == Some(ReviewState::Approved) {
+                (
+                    format!("#{} ✓", pr.number),
+                    Style::new().fg(OK).add_modifier(Modifier::BOLD),
+                )
+            } else if pr.checks == Some(ChecksState::Pending) {
+                (format!("#{} …", pr.number), Style::new().fg(WARN))
+            } else {
+                (format!("#{} open", pr.number), Style::new().fg(OK))
+            }
+        }
+    };
+    Span::styled(label, style)
+}
+
+fn short_agent_id(id: &str) -> &str {
+    match id {
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
+fn dir_basename(path: &Path) -> Option<String> {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn session_sidebar_title(s: &Session) -> String {
+    if let Some(label) = &s.label {
+        return label.clone();
+    }
+    if let Some(task) = &s.task {
+        return format!("[{task}]");
+    }
+    for e in &s.entries {
+        if let Entry::User(text) = e {
+            let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    s.spec.name.to_string()
+}
+
+fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
+    if area.width < 10 || area.height < 4 {
+        return;
+    }
+    let focused = app.mode == Mode::Sidebar;
+    let border_style = if focused {
+        Style::new().fg(ACCENT)
+    } else {
+        DIM
+    };
+    // Draw a slim 1-cell vertical divider on the right edge of the sidebar.
+    let divider_x = area.right().saturating_sub(1);
+    for y in area.y..area.bottom() {
+        f.render_widget(
+            Paragraph::new(Line::styled("│", border_style)),
+            Rect {
+                x: divider_x,
+                y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
+
+    let content_w = area.width.saturating_sub(1);
+    let inner_w = content_w as usize;
+
+    // Row 0: title on left, clickable [repo]/[all] scope pill on right.
+    let scope_text = if app.sidebar_all_repos {
+        "[all]"
+    } else {
+        "[repo]"
+    };
+    let scope_w = str_width(scope_text);
+    let scope_style = if app.sidebar_all_repos {
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        DIM
+    };
+    let title_style = if focused {
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        BOLD
+    };
+    let header_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: content_w,
+        height: 1,
+    };
+    let title_text = " sessions";
+    let pad = inner_w.saturating_sub(str_width(title_text) + scope_w + 1);
+    let header_line = Line::from(vec![
+        Span::styled(title_text, title_style),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(scope_text, scope_style),
+        Span::raw(" "),
+    ]);
+    f.render_widget(Paragraph::new(header_line), header_area);
+    let pill_x = area
+        .x
+        .saturating_add(inner_w.saturating_sub(scope_w + 1) as u16);
+    app.sidebar_hits.borrow_mut().push(SidebarHit {
+        x_start: pill_x,
+        x_end: pill_x.saturating_add(scope_w as u16),
+        y_start: area.y,
+        y_end: area.y.saturating_add(1),
+        action: SidebarHitAction::ToggleScope,
+    });
+
+    // Bottom row: subtle keyboard hint.
+    let footer_y = area.bottom().saturating_sub(1);
+    let footer_text = if focused {
+        " ⏎ open · Tab · R · Esc"
+    } else {
+        " ␣b hide · ␣B focus"
+    };
+    let footer_area = Rect {
+        x: area.x,
+        y: footer_y,
+        width: content_w,
+        height: 1,
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(fit(footer_text, inner_w), DIM)),
+        footer_area,
+    );
+
+    let list_area = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: content_w,
+        height: area.height.saturating_sub(2),
+    };
+    if list_area.height == 0 {
+        return;
+    }
+
+    let active_order = app.sidebar_active_order();
+    let recent_indices = app.sidebar_recent_indices();
+    let items = app.sidebar_items();
+    let focused_item = focused
+        .then(|| items.get(app.sidebar_cursor).cloned())
+        .flatten();
+
+    struct Row {
+        line: Line<'static>,
+        hit: Option<SidebarHitAction>,
+    }
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut focused_row_range: Option<(usize, usize)> = None;
+    let now_ms = u128::from(crate::store::now_millis());
+
+    let push_sep = |spans: &mut Vec<Span<'static>>| {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", DIM));
+        }
+    };
+
+    if !active_order.is_empty() {
+        rows.push(Row {
+            line: Line::styled(
+                format!(" ACTIVE ({})", active_order.len()),
+                Style::new()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            hit: None,
+        });
+        for &si in &active_order {
+            let s = &app.sessions[si];
+            let is_current = si == app.selected;
+            let is_cursor = focused_item == Some(SidebarItem::Active(si));
+            let row_bg = if is_cursor {
+                Style::new().bg(SELECTED_BG)
+            } else {
+                Style::default()
+            };
+            let prefix = if is_cursor {
+                Span::styled("▌", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+            } else if is_current {
+                Span::styled("▎", Style::new().fg(ACCENT))
+            } else {
+                Span::raw(" ")
+            };
+            let (base_glyph, base_color) = status_glyph(s.status);
+            let (glyph, glyph_style) = if matches!(
+                s.status,
+                Status::AwaitingPermission | Status::AwaitingQuestion
+            ) {
+                ("◆ ", Style::new().fg(ASK).add_modifier(Modifier::BOLD))
+            } else if s.attention {
+                ("★ ", Style::new().fg(OK).add_modifier(Modifier::BOLD))
+            } else if s.status == Status::Running {
+                // Static spinner frame string owned per line below.
+                (spinner(s), Style::new().fg(ACCENT))
+            } else if s.status == Status::Idle && is_current {
+                ("● ", Style::new().fg(ACCENT))
+            } else {
+                (base_glyph, Style::new().fg(base_color))
+            };
+            let glyph_text = if glyph.ends_with(' ') {
+                glyph.to_string()
+            } else {
+                format!("{glyph} ")
+            };
+            let title_budget = inner_w.saturating_sub(4);
+            let title = fit(&session_sidebar_title(s), title_budget);
+            let title_style = if is_current || is_cursor {
+                BOLD
+            } else {
+                Style::default()
+            };
+            let line1 = Line::from(vec![
+                prefix,
+                Span::styled(glyph_text, glyph_style),
+                Span::styled(title, title_style),
+            ])
+            .style(row_bg);
+
+            // Line 2: urgent live state, PR/merge badge, worktree state, agent, repo.
+            let mut sub: Vec<Span<'static>> = vec![Span::raw("   ")];
+            match s.status {
+                Status::AwaitingPermission => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled(
+                        "perm!",
+                        Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Status::AwaitingQuestion => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled(
+                        "input!",
+                        Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Status::Running => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled(elapsed(s), Style::new().fg(ACCENT)));
+                }
+                Status::Failed => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled("failed", Style::new().fg(ERR)));
+                }
+                Status::Starting => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled("starting", Style::new().fg(WARN)));
+                }
+                Status::Dormant => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled("standby", DIM));
+                }
+                Status::Idle if s.attention => {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled(
+                        "done",
+                        Style::new().fg(OK).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                Status::Idle => {}
+            }
+
+            let branch_st = app.branch_statuses.get(&s.key);
+            if let Some(pr) = app.session_pr(&s.key, s.pr.as_ref()) {
+                push_sep(&mut sub);
+                sub.push(pr_badge_span(pr));
+            } else if branch_st.is_some_and(|b| b.merged_locally) {
+                push_sep(&mut sub);
+                sub.push(Span::styled(
+                    "merged",
+                    Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                ));
+            }
+
+            let dirty = s
+                .worktree_state
+                .map(|ws| ws.dirty)
+                .or_else(|| branch_st.map(|b| b.dirty))
+                .unwrap_or(false);
+            let commits = s
+                .worktree_state
+                .map(|ws| ws.commits)
+                .or_else(|| branch_st.map(|b| b.commits_ahead))
+                .unwrap_or(0);
+            if dirty || commits > 0 {
+                push_sep(&mut sub);
+                if dirty {
+                    sub.push(Span::styled("*", Style::new().fg(WARN)));
+                    if commits > 0 {
+                        sub.push(Span::raw(" "));
+                    }
+                }
+                if commits > 0 {
+                    sub.push(Span::styled(format!("+{commits}"), Style::new().fg(ACCENT)));
+                }
+            }
+
+            push_sep(&mut sub);
+            sub.push(Span::styled(short_agent_id(s.spec.id).to_string(), DIM));
+
+            if app.sidebar_all_repos {
+                let origin = s.origin_cwd().unwrap_or_else(|| app.cwd());
+                if !app.is_in_current_repo(origin, s.worktree.as_ref()) {
+                    if let Some(name) = dir_basename(origin) {
+                        push_sep(&mut sub);
+                        sub.push(Span::styled(name, DIM));
+                    }
+                }
+            }
+
+            let line2 = Line::from(truncate_spans(sub, inner_w.saturating_sub(1))).style(row_bg);
+            let start = rows.len();
+            let action = Some(SidebarHitAction::Active(si));
+            rows.push(Row {
+                line: line1,
+                hit: action.clone(),
+            });
+            rows.push(Row {
+                line: line2,
+                hit: action,
+            });
+            if is_cursor {
+                focused_row_range = Some((start, rows.len()));
+            }
+        }
+    }
+
+    if !recent_indices.is_empty() {
+        if !rows.is_empty() {
+            rows.push(Row {
+                line: Line::from(""),
+                hit: None,
+            });
+        }
+        rows.push(Row {
+            line: Line::styled(
+                format!(" RECENT ({})", recent_indices.len()),
+                Style::new()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            hit: None,
+        });
+        for &ri in &recent_indices {
+            let Some(item) = app.sidebar_recent.get(ri) else {
+                continue;
+            };
+            let rec = &item.record;
+            let is_cursor = focused_item == Some(SidebarItem::Recent(ri));
+            let row_bg = if is_cursor {
+                Style::new().bg(SELECTED_BG)
+            } else {
+                Style::default()
+            };
+            let prefix = if is_cursor {
+                Span::styled("▌", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+            } else {
+                Span::raw(" ")
+            };
+            let glyph = if rec.session_id.is_some() {
+                Span::styled("○ ", DIM)
+            } else {
+                Span::styled("◌ ", DIM)
+            };
+            let raw_title = rec
+                .label
+                .as_deref()
+                .filter(|l| !l.trim().is_empty())
+                .map(ToString::to_string)
+                .or_else(|| rec.task.as_ref().map(|t| format!("[{t}]")))
+                .or_else(|| (!item.preview.is_empty()).then(|| item.preview.clone()))
+                .unwrap_or_else(|| {
+                    crate::agent::find(&rec.agent)
+                        .map_or(rec.agent.as_str(), |s| s.name)
+                        .to_string()
+                });
+            let title_budget = inner_w.saturating_sub(4);
+            let title_style = if is_cursor { BOLD } else { Style::default() };
+            let line1 = Line::from(vec![
+                prefix,
+                glyph,
+                Span::styled(fit(&raw_title, title_budget), title_style),
+            ])
+            .style(row_bg);
+
+            let mut sub: Vec<Span<'static>> = vec![Span::raw("   ")];
+            let branch_st = app.branch_statuses.get(&item.key);
+            if let Some(pr) = app.session_pr(&item.key, rec.pr.as_ref()) {
+                push_sep(&mut sub);
+                sub.push(pr_badge_span(pr));
+            } else if branch_st.is_some_and(|b| b.merged_locally) {
+                push_sep(&mut sub);
+                sub.push(Span::styled(
+                    "merged",
+                    Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+                ));
+            }
+            push_sep(&mut sub);
+            sub.push(Span::styled(short_agent_id(&rec.agent).to_string(), DIM));
+            if app.sidebar_all_repos && !app.is_in_current_repo(&rec.cwd, rec.worktree.as_ref()) {
+                if let Some(name) = dir_basename(&rec.cwd) {
+                    push_sep(&mut sub);
+                    sub.push(Span::styled(name, DIM));
+                }
+            }
+            let age = format_age(rec.effective_updated_at(&item.key), now_ms);
+            if !age.is_empty() {
+                push_sep(&mut sub);
+                sub.push(Span::styled(age, DIM));
+            }
+
+            let line2 = Line::from(truncate_spans(sub, inner_w.saturating_sub(1))).style(row_bg);
+            let start = rows.len();
+            let action = Some(SidebarHitAction::Recent(item.key.clone()));
+            rows.push(Row {
+                line: line1,
+                hit: action.clone(),
+            });
+            rows.push(Row {
+                line: line2,
+                hit: action,
+            });
+            if is_cursor {
+                focused_row_range = Some((start, rows.len()));
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        app.sidebar_max_scroll.set(0);
+        app.sidebar_scroll.set(0);
+        let mut empty = vec![Line::styled(" no sessions yet", DIM)];
+        if !app.sidebar_all_repos && !app.sidebar_recent.is_empty() {
+            empty.push(Line::styled(" Tab for all repos", DIM));
+        }
+        f.render_widget(Paragraph::new(empty), list_area);
+        return;
+    }
+
+    let view_h = list_area.height as usize;
+    let total_rows = rows.len();
+    let max_scroll = total_rows.saturating_sub(view_h).min(u16::MAX as usize) as u16;
+    app.sidebar_max_scroll.set(max_scroll);
+
+    let mut scroll = app.sidebar_scroll.get().min(max_scroll) as usize;
+    if let Some((start, end)) = focused_row_range {
+        if start < scroll {
+            scroll = start;
+        } else if end > scroll + view_h {
+            scroll = end.saturating_sub(view_h);
+        }
+    }
+    let scroll_u16 = (scroll.min(max_scroll as usize)) as u16;
+    app.sidebar_scroll.set(scroll_u16);
+
+    let visible_end = (scroll + view_h).min(total_rows);
+    let mut hits = app.sidebar_hits.borrow_mut();
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible_end - scroll);
+    for (offset, row) in rows[scroll..visible_end].iter().enumerate() {
+        let screen_y = list_area.y.saturating_add(offset as u16);
+        if let Some(action) = &row.hit {
+            hits.push(SidebarHit {
+                x_start: list_area.x,
+                x_end: list_area.right(),
+                y_start: screen_y,
+                y_end: screen_y.saturating_add(1),
+                action: action.clone(),
+            });
+        }
+        lines.push(row.line.clone());
+    }
+    f.render_widget(Paragraph::new(lines), list_area);
+}
+
 fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let Some(s) = app.current() else { return };
 
@@ -959,6 +1531,27 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
             DIM,
         ));
     }
+    let mut pr_link: Option<(usize, usize, String)> = None;
+    if let Some(pr) = app.session_pr(&s.key, s.pr.as_ref()) {
+        left.push(Span::raw("  "));
+        let start_col = spans_display_width(&left);
+        let badge = pr_badge_span(pr);
+        let badge_w = str_width(badge.content.as_ref());
+        left.push(badge);
+        if let Some(url) = &pr.url {
+            pr_link = Some((start_col, badge_w, url.clone()));
+        }
+    } else if app
+        .branch_statuses
+        .get(&s.key)
+        .is_some_and(|b| b.merged_locally)
+    {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(
+            "merged",
+            Style::new().fg(ASK).add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(m) = s.model_name() {
         left.push(Span::styled(format!(" · {m}"), DIM));
     }
@@ -982,6 +1575,16 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         (area.width as usize).saturating_sub(right_w + 1)
     };
     let left = truncate_spans(left, left_budget);
+    if let Some((start_col, badge_w, url)) = pr_link {
+        if badge_w > 0 && start_col + badge_w <= left_budget {
+            app.visible_links.borrow_mut().push(ScreenLink {
+                x: area.x.saturating_add(start_col as u16),
+                y: area.y,
+                width: badge_w as u16,
+                url,
+            });
+        }
+    }
     f.render_widget(Paragraph::new(Line::from(left)), area);
     if !right.is_empty() {
         f.render_widget(
@@ -1718,7 +2321,6 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
     let Some(s) = app.current() else {
         app.max_scroll.set(0);
         app.transcript_text.borrow_mut().clear();
-        app.visible_links.borrow_mut().clear();
         app.trace_toggles.borrow_mut().clear();
         render_welcome(f, inner);
         return;
@@ -1726,7 +2328,6 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
     if s.entries.is_empty() {
         app.max_scroll.set(0);
         app.transcript_text.borrow_mut().clear();
-        app.visible_links.borrow_mut().clear();
         app.trace_toggles.borrow_mut().clear();
         render_logo(f, inner);
         let msg = match s.status {
@@ -1788,7 +2389,7 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
             })
         })
         .collect();
-    *app.visible_links.borrow_mut() = visible_links;
+    app.visible_links.borrow_mut().extend(visible_links);
 
     if !app.search_query.is_empty() {
         let current_line = app
@@ -2165,6 +2766,7 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
         _ if app.leader => (" LEADER ", ASK),
         Mode::Normal => (" NORMAL ", ACCENT),
         Mode::Insert => (" INSERT ", OK),
+        Mode::Sidebar => (" SIDEBAR ", ACCENT),
         Mode::Picker => (" PICK ", ASK),
         Mode::Model => (" MODEL ", ASK),
         Mode::Effort => (" EFFORT ", ASK),
@@ -2315,6 +2917,11 @@ fn render_leader_popup(f: &mut Frame, app: &App, status: Rect) {
     }
     let trace_label = if app.show_trace { "compact" } else { "details" };
     let mouse_label = if app.mouse { "mouse off" } else { "mouse on" };
+    let sidebar_label = if app.sidebar_visible {
+        "hide sidebar"
+    } else {
+        "show sidebar"
+    };
 
     let session_items: &[(&str, &str)] = &[
         ("n", "new worktree"),
@@ -2335,6 +2942,8 @@ fn render_leader_popup(f: &mut Frame, app: &App, status: Rect) {
         ("x", "clear queue"),
     ];
     let view_items: &[(&str, &str)] = &[
+        ("b", sidebar_label),
+        ("B", "focus sidebar"),
         ("/", "search"),
         ("g/G", "top / bottom"),
         ("v", "paste image"),
@@ -3296,13 +3905,9 @@ fn render_help(f: &mut Frame) {
         pair("d", "close session", "r", "rename session"),
         pair("M", "model (/model)", "e", "effort (/effort)"),
         pair("o", "mode (/mode)", "u", "usage & context"),
-        pair("t", "thoughts & tools", "x", "clear queue"),
-        pair(
-            "v / /",
-            "image / search",
-            "m g/G ? q",
-            "mouse / scroll / help / quit",
-        ),
+        pair("b / B", "sidebar hide/focus", "t", "thoughts & tools"),
+        pair("x", "clear queue", "v / /", "image / search"),
+        pair("m", "mouse toggle", "g/G ? q", "scroll / help / quit"),
         Line::from(""),
         heading("session & scroll"),
         row("S-Tab / C-o", "cycle session mode / toggle details"),
@@ -5276,7 +5881,7 @@ mod tests {
 
         let transcript_highlights = |term: &Terminal<TestBackend>, app: &App| {
             let buf = term.backend().buffer();
-            let view = transcript_area(buf.area, app.input.line_count(), 0, 0);
+            let view = transcript_area(buf.area, app.sidebar_visible, app.input.line_count(), 0, 0);
             let mut cur_hl = String::new();
             let mut other_hl = String::new();
             for y in view.y..view.bottom() {
@@ -5874,13 +6479,14 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let screen = dump(&term);
-        assert!(screen.contains("/ commands (7)"), "{screen}");
+        assert!(screen.contains("/ commands (8)"), "{screen}");
         assert!(screen.contains("/model"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
         assert!(screen.contains("/effort"), "{screen}");
         assert!(screen.contains("/mode"), "{screen}");
         assert!(screen.contains("/task"), "{screen}");
         assert!(screen.contains("/history"), "{screen}");
+        assert!(screen.contains("/sidebar"), "{screen}");
         assert!(screen.contains("/compact"), "{screen}");
         assert!(screen.contains("Compact conversation history"), "{screen}");
         assert!(screen.contains("/web"), "{screen}");
@@ -6441,10 +7047,13 @@ mod tests {
         let qh = queue_height(&app.sessions[0]);
         assert_eq!(qh, 4);
         let area = Rect::new(0, 0, 90, 24);
-        let t_area = transcript_area(area, 1, qh, 0);
-        assert_eq!(locate(area, 1, qh, 0, 5, t_area.bottom()), Region::Other);
+        let t_area = transcript_area(area, true, 1, qh, 0);
         assert_eq!(
-            locate(area, 1, qh, 0, 5, t_area.bottom() + qh),
+            locate(area, true, 1, qh, 0, 5, t_area.bottom()),
+            Region::Other
+        );
+        assert_eq!(
+            locate(area, true, 1, qh, 0, 5, t_area.bottom() + qh),
             Region::Input
         );
 
@@ -6587,6 +7196,7 @@ mod tests {
                     task: Some("auth".into()),
                     closed: true,
                     updated_at: Some(crate::store::now_millis()),
+                    pr: None,
                 },
             )
             .unwrap();
@@ -6606,6 +7216,7 @@ mod tests {
                     task: Some("billing".into()),
                     closed: true,
                     updated_at: Some(crate::store::now_millis()),
+                    pr: None,
                 },
             )
             .unwrap();
@@ -6751,13 +7362,13 @@ mod tests {
 
         // `locate` and `transcript_area` respect the taller input box.
         let area = Rect::new(0, 0, 80, 24);
-        let t_area = transcript_area(area, 1, 0, THUMB_STRIP_ROWS);
+        let t_area = transcript_area(area, true, 1, 0, THUMB_STRIP_ROWS);
         assert_eq!(
-            locate(area, 1, 0, THUMB_STRIP_ROWS, thumbs[0].x, thumbs[0].y),
+            locate(area, true, 1, 0, THUMB_STRIP_ROWS, thumbs[0].x, thumbs[0].y),
             Region::Input
         );
         assert_eq!(
-            locate(area, 1, 0, THUMB_STRIP_ROWS, 5, t_area.bottom() - 1),
+            locate(area, true, 1, 0, THUMB_STRIP_ROWS, 5, t_area.bottom() - 1),
             Region::Transcript
         );
 
@@ -6825,5 +7436,211 @@ mod tests {
         let mut short = Terminal::new(TestBackend::new(80, 10)).unwrap();
         short.draw(|f| render(f, &app)).unwrap();
         assert!(app.visible_thumbs.borrow().is_empty());
+    }
+
+    #[test]
+    fn render_left_sidebar_shows_statuses_prs_scopes_clicks_and_auto_hides_narrow() {
+        use crate::git_status::{BranchStatus, ChecksState, PrInfo, PrState, ReviewState};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo-main");
+        let other = dir.path().join("repo-other");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let store = crate::store::Store::new(dir.path().join("sessions"));
+        let now = crate::store::now_millis();
+
+        store
+            .save(
+                "100-claude",
+                &crate::store::Record {
+                    agent: "claude".into(),
+                    cwd: cwd.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("ship sidebar".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("merged-feat".into()),
+                    session_id: Some("acp-1".into()),
+                    task: None,
+                    closed: true,
+                    updated_at: Some(now.saturating_sub(120_000)),
+                    pr: Some(PrInfo {
+                        number: 38,
+                        state: PrState::Merged,
+                        review: Some(ReviewState::Approved),
+                        checks: Some(ChecksState::Passing),
+                        url: Some("https://github.com/org/repo/pull/38".into()),
+                        title: Some("Ship sidebar".into()),
+                    }),
+                },
+            )
+            .unwrap();
+        store
+            .save(
+                "200-codex",
+                &crate::store::Record {
+                    agent: "codex".into(),
+                    cwd: other.clone(),
+                    worktree: None,
+                    entries: vec![Entry::User("other repo work".into())],
+                    model: None,
+                    effort: None,
+                    mode: None,
+                    label: Some("other-task".into()),
+                    session_id: None,
+                    task: None,
+                    closed: true,
+                    updated_at: Some(now.saturating_sub(60_000)),
+                    pr: None,
+                },
+            )
+            .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store, tx);
+
+        let (mut s0, _) = Session::detached(0, find("claude").unwrap());
+        s0.key = "300-claude".into();
+        s0.label = Some("fix-retry".into());
+        s0.status = Status::AwaitingQuestion;
+        let (mut s1, _) = Session::detached(1, find("codex").unwrap());
+        s1.key = "301-codex".into();
+        s1.label = Some("ci-fix".into());
+        s1.status = Status::Idle;
+        s1.attention = true;
+        app.sessions.push(s0);
+        app.sessions.push(s1);
+        app.selected = 0;
+        app.refresh_sidebar_recent();
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "300-claude".into(),
+            BranchStatus {
+                branch: Some("mijote/claude-1".into()),
+                merged_locally: false,
+                dirty: true,
+                commits_ahead: 2,
+                pr: Some(PrInfo {
+                    number: 42,
+                    state: PrState::Open,
+                    review: Some(ReviewState::Approved),
+                    checks: Some(ChecksState::Passing),
+                    url: Some("https://github.com/org/repo/pull/42".into()),
+                    title: Some("Fix retry".into()),
+                }),
+            },
+        );
+        statuses.insert(
+            "301-codex".into(),
+            BranchStatus {
+                branch: Some("mijote/codex-1".into()),
+                merged_locally: false,
+                dirty: false,
+                commits_ahead: 1,
+                pr: Some(PrInfo {
+                    number: 43,
+                    state: PrState::Open,
+                    review: None,
+                    checks: Some(ChecksState::Failing),
+                    url: Some("https://github.com/org/repo/pull/43".into()),
+                    title: Some("CI fix".into()),
+                }),
+            },
+        );
+        app.apply_branch_statuses(statuses);
+
+        // Wide terminal (120x24) renders the left sidebar with active, recent, PR, and input badges.
+        let area = Rect::new(0, 0, 120, 24);
+        assert_eq!(locate(area, true, 1, 0, 0, 4, 5), Region::Sidebar);
+        assert_eq!(locate(area, true, 1, 0, 0, 40, 5), Region::Transcript);
+        assert_eq!(locate(area, false, 1, 0, 0, 4, 5), Region::Transcript);
+
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&term);
+        assert!(screen.contains("sessions"), "{screen}");
+        assert!(screen.contains("[repo]"), "{screen}");
+        assert!(screen.contains("ACTIVE (2)"), "{screen}");
+        assert!(screen.contains("RECENT (1)"), "{screen}");
+        assert!(screen.contains("fix-retry"), "{screen}");
+        assert!(screen.contains("input!"), "{screen}");
+        assert!(screen.contains("#42 ✓"), "{screen}");
+        assert!(screen.contains("#43 ✕"), "{screen}");
+        assert!(screen.contains("merged-feat"), "{screen}");
+        assert!(screen.contains("#38 merged"), "{screen}");
+        assert!(!screen.contains("other-task"), "{screen}");
+        // Header PR badge registers a clickable OSC 8 link.
+        assert!(
+            app.visible_links
+                .borrow()
+                .iter()
+                .any(|l| l.url == "https://github.com/org/repo/pull/42"),
+            "{:?}",
+            app.visible_links.borrow()
+        );
+
+        // Clicking the `[repo]` pill switches to `[all]` and reveals `other-task`.
+        let scope_hit = app
+            .sidebar_hits
+            .borrow()
+            .iter()
+            .find(|h| h.action == SidebarHitAction::ToggleScope)
+            .cloned()
+            .expect("scope toggle hit");
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: scope_hit.x_start,
+                row: scope_hit.y_start,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+        assert!(app.sidebar_all_repos);
+        term.draw(|f| render(f, &app)).unwrap();
+        let all_screen = dump(&term);
+        assert!(all_screen.contains("[all]"), "{all_screen}");
+        assert!(all_screen.contains("other-task"), "{all_screen}");
+        assert!(all_screen.contains("repo-other"), "{all_screen}");
+
+        // Clicking an active session card switches to it.
+        let s1_hit = app
+            .sidebar_hits
+            .borrow()
+            .iter()
+            .find(|h| h.action == SidebarHitAction::Active(1))
+            .cloned()
+            .expect("active session hit");
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: s1_hit.x_start,
+                row: s1_hit.y_start,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+        assert_eq!(app.selected, 1);
+
+        // Focusing sidebar shows `SIDEBAR` status badge and focused footer hints.
+        app.focus_sidebar();
+        term.draw(|f| render(f, &app)).unwrap();
+        let focused_screen = dump(&term);
+        assert!(focused_screen.contains(" SIDEBAR "), "{focused_screen}");
+        assert!(focused_screen.contains("⏎ open"), "{focused_screen}");
+
+        // Narrow terminal (< 96 cols) auto-hides the sidebar cleanly.
+        let narrow_area = Rect::new(0, 0, 80, 24);
+        assert_eq!(sidebar_width(narrow_area, true), 0);
+        assert_eq!(locate(narrow_area, true, 1, 0, 0, 4, 5), Region::Transcript);
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|f| render(f, &app)).unwrap();
+        let narrow_screen = dump(&narrow);
+        assert!(!narrow_screen.contains("ACTIVE (2)"), "{narrow_screen}");
     }
 }

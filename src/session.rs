@@ -16,6 +16,7 @@ use crate::agent::acp::{
 };
 use crate::agent::{install, AgentSpec};
 use crate::files::ImageAttachment;
+use crate::git_status::PrInfo;
 use crate::store::{self, Record};
 use crate::worktree::{Released, State as WorktreeState, Worktree};
 
@@ -416,6 +417,8 @@ pub struct Session {
     pub worktree: Option<Worktree>,
     /// Cached git dirty/ahead counts for `worktree`.
     pub worktree_state: Option<WorktreeState>,
+    /// Last-known GitHub PR associated with this session's branch.
+    pub pr: Option<PrInfo>,
     /// When the current turn started; `None` while not running.
     pub turn_started: Option<Instant>,
     /// Models the agent advertised; empty until it is ready.
@@ -537,6 +540,7 @@ impl Session {
         s.origin_cwd = origin_cwd;
         s.worktree = worktree;
         s.refresh_worktree_state();
+        s.pr = rec.pr;
         s.preferred_model = rec.model;
         s.preferred_effort = rec.effort;
         s.preferred_mode = rec.mode;
@@ -626,6 +630,7 @@ impl Session {
             queue: VecDeque::new(),
             worktree: None,
             worktree_state: None,
+            pr: None,
             turn_started: None,
             models: ModelState::default(),
             preferred_model: None,
@@ -759,6 +764,7 @@ impl Session {
             task: self.task.clone(),
             closed,
             updated_at: Some(store::now_millis()),
+            pr: self.pr.clone(),
         }
     }
 
@@ -2584,6 +2590,7 @@ for line in sys.stdin:
             task: None,
             closed: false,
             updated_at: None,
+            pr: None,
         };
         let mut s = Session::restored(
             1,

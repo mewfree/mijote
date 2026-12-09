@@ -12,8 +12,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::git_status::PrInfo;
 use crate::session::Entry;
 use crate::worktree::Worktree;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted UI preferences stored outside `*.json` session records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    /// Whether the left session sidebar is visible (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub sidebar_visible: bool,
+    /// Whether the sidebar shows sessions across all repositories (`true`) or
+    /// only the current repository/directory (`false`).
+    #[serde(default)]
+    pub sidebar_all_repos: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_visible: true,
+            sidebar_all_repos: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
@@ -49,6 +75,9 @@ pub struct Record {
     /// Last-saved unix timestamp in milliseconds (used to sort history).
     #[serde(default)]
     pub updated_at: Option<u64>,
+    /// Last-known GitHub PR associated with this session's branch.
+    #[serde(default)]
+    pub pr: Option<PrInfo>,
 }
 
 impl Record {
@@ -177,6 +206,10 @@ impl Store {
         self.dir.join("last-agent")
     }
 
+    fn ui_prefs_path(&self) -> PathBuf {
+        self.dir.join("prefs").join("ui.json")
+    }
+
     fn history_path(&self, project: &Path) -> PathBuf {
         let slug = project_slug(project);
         let hash = fnv1a_64(project.as_os_str().as_encoded_bytes());
@@ -212,6 +245,42 @@ impl Store {
         if rec.worktree.take().is_some() {
             let _ = self.save(key, &rec);
         }
+    }
+
+    /// Update the cached GitHub PR metadata on an existing record without
+    /// changing its `updated_at` timestamp.
+    pub fn update_pr(&self, key: &str, pr: &PrInfo) {
+        let path = self.path(key);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut rec) = serde_json::from_slice::<Record>(&bytes) else {
+            return;
+        };
+        if rec.pr.as_ref() != Some(pr) {
+            rec.pr = Some(pr.clone());
+            let _ = self.save(key, &rec);
+        }
+    }
+
+    /// Persist UI preferences atomically under `prefs/ui.json`.
+    pub fn save_ui_prefs(&self, prefs: &UiPrefs) -> std::io::Result<()> {
+        let path = self.ui_prefs_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(prefs)?)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Load persisted UI preferences, falling back to `UiPrefs::default()` when
+    /// absent or corrupt.
+    pub fn load_ui_prefs(&self) -> UiPrefs {
+        let Ok(bytes) = std::fs::read(self.ui_prefs_path()) else {
+            return UiPrefs::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     /// Record the agent id used in the most recent conversation.
@@ -335,6 +404,7 @@ mod tests {
             task: None,
             closed: false,
             updated_at: None,
+            pr: None,
         }
     }
 
@@ -547,6 +617,7 @@ mod tests {
             task: None,
             closed: false,
             updated_at: None,
+            pr: None,
         };
         store.save("100-claude", &rec).unwrap();
         store.clear_worktree("100-claude");
@@ -599,5 +670,58 @@ mod tests {
         );
         assert!(all[0].1.closed);
         assert_eq!(all[1].1.cwd, PathBuf::from("/repo-b"));
+    }
+
+    #[test]
+    fn ui_prefs_default_round_trip_and_do_not_interfere_with_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+
+        // Defaults: sidebar visible, scoped to current repo.
+        let def = store.load_ui_prefs();
+        assert!(def.sidebar_visible);
+        assert!(!def.sidebar_all_repos);
+
+        let custom = UiPrefs {
+            sidebar_visible: false,
+            sidebar_all_repos: true,
+        };
+        store.save_ui_prefs(&custom).unwrap();
+        assert_eq!(store.load_ui_prefs(), custom);
+
+        // Prefs must not show up as session records or affect last_agent.
+        assert!(store.load_all().is_empty());
+        assert_eq!(store.last_agent(), None);
+
+        // Corrupt prefs fall back cleanly to defaults.
+        std::fs::write(store.ui_prefs_path(), "{bad").unwrap();
+        assert_eq!(store.load_ui_prefs(), UiPrefs::default());
+    }
+
+    #[test]
+    fn update_pr_persists_without_altering_updated_at() {
+        use crate::git_status::{ChecksState, PrState, ReviewState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let mut rec = record("/repo");
+        rec.updated_at = Some(12_345);
+        store.save("100-claude", &rec).unwrap();
+
+        let pr = PrInfo {
+            number: 42,
+            state: PrState::Merged,
+            review: Some(ReviewState::Approved),
+            checks: Some(ChecksState::Passing),
+            url: Some("https://github.com/org/repo/pull/42".into()),
+            title: Some("Add sidebar".into()),
+        };
+        store.update_pr("100-claude", &pr);
+        store.update_pr("missing-key", &pr);
+
+        let loaded = store.load(Path::new("/repo"));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.pr.as_ref(), Some(&pr));
+        assert_eq!(loaded[0].1.updated_at, Some(12_345));
     }
 }
