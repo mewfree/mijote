@@ -37,7 +37,9 @@ The prompt is a vim-style editor: =i= / =Enter= insert, =Esc= back to normal,
 immediately (native ACP steering when supported, else interrupt & send),
 =Shift-Enter= (or =Alt-Enter=, =Ctrl-J=) newline, =Up=/=Down= (and =k=/=j= in
 normal mode) to edit queued messages (when empty) or browse prompt history at
-the first/last line, and =Ctrl-x= to clear queued messages. Normal mode has
+the first/last line, and =Ctrl-x= to clear queued messages. Use =/clear= in
+the prompt to archive the current conversation to history and start fresh in
+the same session/worktree. Normal mode has
 motions (=h l j k 0 ^ $ w b e gg G=), operators (=d c y= + motion), =x p u
 Ctrl-r= and counts. Bracketed paste works in insert mode; pastes over 3 lines
 or 500 characters collapse to a =[Pasted text #1 +N lines]= placeholder and

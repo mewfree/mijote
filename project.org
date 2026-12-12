@@ -143,3 +143,6 @@ Inline thumbnail strip inside the prompt box (=src/ui/graphics.rs=, =src/ui/mod.
 
 ** DONE Collapsible session & PR status sidebar
 Left session sidebar (=src/ui/mod.rs=, =src/app.rs=, =src/git_status.rs=, =src/store.rs=) visible by default on wide terminals (>=96 cols) with persisted visibility and repo/all-repos scope (=prefs/ui.json=), toggleable via =leader + b= / =/sidebar= and focusable via =leader + B= or mouse click. Lists active sessions and recent history with live agent/input badges (=perm!=, =input!=, working elapsed, =done=), local git merge/worktree state, and background-polled GitHub PR status via =gh= (=#N open/✓/✕/…/draft/merged/closed= + clickable OSC 8 PR links in the header and cached PR metadata on saved records).
+
+** DONE Clear conversation command (=/clear=)
+Local =/clear= slash command (=src/app.rs=, =src/session.rs=, =src/agent/acp.rs=, =src/store.rs=) with autocomplete precedence over agent commands. Archives the prior conversation to history when it has turns, clears the transcript, usage gauge, scroll/search/trace state, and queued prompts, and resets the ACP session in place via warm =session/new= (with transparent process-respawn fallback and active =sessionId= notification filtering) while preserving the agent, worktree, label, task, and model/effort/mode settings.

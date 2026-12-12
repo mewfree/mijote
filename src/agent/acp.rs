@@ -852,6 +852,7 @@ pub struct AcpClient {
     modes: SessionModeState,
     commands: Vec<AvailableCommand>,
     usage: Option<UsageUpdate>,
+    active_session_id: Option<String>,
     embedded_context: bool,
     supports_image: bool,
     supports_steering: bool,
@@ -896,6 +897,7 @@ impl AcpClient {
             modes: SessionModeState::default(),
             commands: Vec::new(),
             usage: None,
+            active_session_id: None,
             embedded_context: false,
             supports_image: false,
             supports_steering: false,
@@ -1012,6 +1014,16 @@ impl AcpClient {
         on_event(ev);
     }
 
+    fn matches_active_session(&self, params: &Value) -> bool {
+        match (
+            self.active_session_id.as_deref(),
+            params.get("sessionId").and_then(Value::as_str),
+        ) {
+            (Some(active), Some(got)) => active == got,
+            _ => true,
+        }
+    }
+
     fn dispatch_idle_stdout(
         &mut self,
         msg: Value,
@@ -1025,12 +1037,16 @@ impl AcpClient {
                 }
             }
             (Some("session/update"), None) => {
-                if let Some(update) = msg.pointer("/params/update") {
-                    self.handle_session_update(update, on_event);
+                if self.matches_active_session(&msg["params"]) {
+                    if let Some(update) = msg.pointer("/params/update") {
+                        self.handle_session_update(update, on_event);
+                    }
                 }
             }
             (Some("_claude/sdkMessage"), None) => {
-                dispatch_claude_sdk_message(&msg["params"], on_event);
+                if self.matches_active_session(&msg["params"]) {
+                    dispatch_claude_sdk_message(&msg["params"], on_event);
+                }
             }
             (Some(_), Some(rid)) => {
                 let reply = json!({
@@ -1136,12 +1152,16 @@ impl AcpClient {
                 }
                 // Notification.
                 (Some("session/update"), None) => {
-                    if let Some(update) = msg.pointer("/params/update") {
-                        self.handle_session_update(update, on_event);
+                    if self.matches_active_session(&msg["params"]) {
+                        if let Some(update) = msg.pointer("/params/update") {
+                            self.handle_session_update(update, on_event);
+                        }
                     }
                 }
                 (Some("_claude/sdkMessage"), None) => {
-                    dispatch_claude_sdk_message(&msg["params"], on_event);
+                    if self.matches_active_session(&msg["params"]) {
+                        dispatch_claude_sdk_message(&msg["params"], on_event);
+                    }
                 }
                 // Agent->client request.
                 (Some(m), Some(rid)) => {
@@ -1256,6 +1276,7 @@ impl AcpClient {
     }
 
     fn reset_session_state(&mut self) {
+        self.active_session_id = None;
         self.commands.clear();
         self.usage = None;
         self.models = ModelState::default();
@@ -1300,6 +1321,7 @@ impl AcpClient {
         cwd: &Path,
         meta: Option<Value>,
     ) -> Result<String, AcpError> {
+        let _ = self.poll_updates(|_| {});
         self.reset_session_state();
         let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
         if let Some(m) = meta {
@@ -1307,11 +1329,13 @@ impl AcpClient {
         }
         let result = self.call_quiet("session/new", params)?;
         self.apply_session_setup_response(&result);
-        result
+        let sid = result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| AcpError::Protocol("session/new: missing sessionId".into()))
+            .ok_or_else(|| AcpError::Protocol("session/new: missing sessionId".into()))?;
+        self.active_session_id = Some(sid.clone());
+        Ok(sid)
     }
 
     /// Reattach to an existing ACP session without replaying transcript history
@@ -1327,6 +1351,7 @@ impl AcpClient {
         cwd: &Path,
         meta: Option<Value>,
     ) -> Result<String, AcpError> {
+        let _ = self.poll_updates(|_| {});
         self.reset_session_state();
         let mut params = json!({
             "sessionId": session_id,
@@ -1338,11 +1363,13 @@ impl AcpClient {
         }
         let result = self.call_quiet("session/resume", params)?;
         self.apply_session_setup_response(&result);
-        Ok(result
+        let sid = result
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or(session_id)
-            .to_string())
+            .to_string();
+        self.active_session_id = Some(sid.clone());
+        Ok(sid)
     }
 
     /// Reload an existing ACP session (requires `agentCapabilities.loadSession`).
@@ -1359,6 +1386,7 @@ impl AcpClient {
         cwd: &Path,
         meta: Option<Value>,
     ) -> Result<String, AcpError> {
+        let _ = self.poll_updates(|_| {});
         self.reset_session_state();
         let mut params = json!({
             "sessionId": session_id,
@@ -1370,11 +1398,13 @@ impl AcpClient {
         }
         let result = self.call_quiet("session/load", params)?;
         self.apply_session_setup_response(&result);
-        Ok(result
+        let sid = result
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or(session_id)
-            .to_string())
+            .to_string();
+        self.active_session_id = Some(sid.clone());
+        Ok(sid)
     }
 
     /// Models the agent advertised in `session/new` (empty if none).
@@ -3810,5 +3840,81 @@ for line in sys.stdin:
         );
         assert_eq!(client.commands().len(), 1);
         assert_eq!(client.commands()[0].name, "review");
+    }
+
+    #[test]
+    fn second_new_session_resets_state_and_ignores_stale_session_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+count = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, mid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "protocolVersion":1,
+            "agentCapabilities":{},
+            "agentInfo":{"name":"fake-clear"}
+        }}), flush=True)
+    elif m == "session/new":
+        count += 1
+        sid = f"s{count}"
+        if count == 1:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":sid,
+                "update":{"sessionUpdate":"usage_update","used":5000,"size":100000}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+                "sessionId":sid,
+                "availableCommands":[{"name":"old","description":"Old cmd"}]
+            }}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+                "sessionId":sid,
+                "availableCommands":[{"name":"fresh","description":"Fresh cmd"}]
+            }}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        # Emit a stale update for s1 before replying for s2.
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":sid,
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"clean"}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        client.initialize().unwrap();
+
+        let s1 = client.new_session(dir.path()).unwrap();
+        assert_eq!(s1, "s1");
+        assert_eq!(client.usage().map(|u| u.used), Some(5000));
+        assert_eq!(client.commands()[0].name, "old");
+
+        let s2 = client.new_session(dir.path()).unwrap();
+        assert_eq!(s2, "s2");
+        assert!(client.usage().is_none());
+        assert_eq!(client.commands().len(), 1);
+        assert_eq!(client.commands()[0].name, "fresh");
+
+        let mut texts = Vec::new();
+        let stop = client
+            .prompt(
+                &s2,
+                "hello",
+                |ev| {
+                    if let Event::AgentText(t) = ev {
+                        texts.push(t);
+                    }
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(texts, vec!["clean"]);
     }
 }

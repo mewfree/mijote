@@ -346,8 +346,9 @@ pub fn active_slash_command(chars: &[char], cursor: usize) -> Option<(usize, Str
 }
 
 /// Build the combined slash-command list for `session`: local built-ins
-/// (`/model`, `/effort`, `/mode`) alongside agent-advertised commands
-/// (deduplicated case-insensitively with local commands taking precedence).
+/// (`/model`, `/effort`, `/mode`, `/task`, `/history`, `/sidebar`, `/clear`)
+/// alongside agent-advertised commands (deduplicated case-insensitively with
+/// local commands taking precedence).
 pub fn session_slash_commands(session: &Session) -> Vec<SlashCommandEntry> {
     let mut out = vec![
         SlashCommandEntry {
@@ -384,6 +385,12 @@ pub fn session_slash_commands(session: &Session) -> Vec<SlashCommandEntry> {
             name: "sidebar".to_string(),
             description: "Toggle or configure session sidebar".to_string(),
             input_hint: Some("[show|hide|repo|all]".to_string()),
+            local: true,
+        },
+        SlashCommandEntry {
+            name: "clear".to_string(),
+            description: "Clear transcript and start a fresh conversation".to_string(),
+            input_hint: None,
             local: true,
         },
     ];
@@ -2892,6 +2899,7 @@ impl App {
             || self.slash_task(&text)
             || self.slash_history(&text)
             || self.slash_sidebar(&text)
+            || self.slash_clear(&text)
         {
             self.history_nav = None;
             self.input.clear();
@@ -3656,6 +3664,78 @@ impl App {
             }
         }
         true
+    }
+
+    /// Handle `/clear` locally: archive the current conversation to history
+    /// (when it has turns), clear transcript/usage/queue, and start a fresh
+    /// ACP session in place while keeping the agent, worktree, label, task,
+    /// and model/effort/mode settings.
+    fn slash_clear(&mut self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("/clear") else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false; // e.g. `/clearing`
+        }
+        if !rest.trim().is_empty() {
+            self.set_message("usage: /clear");
+            return true;
+        }
+        self.clear_current_session();
+        true
+    }
+
+    fn clear_current_session(&mut self) {
+        let Some(status) = self.current().map(|s| s.status) else {
+            return;
+        };
+        if status == Status::Starting {
+            self.set_message("agent is still starting");
+            return;
+        }
+        if matches!(
+            status,
+            Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
+        ) {
+            self.set_message("clear the session between turns");
+            return;
+        }
+        let Some(s) = self.sessions.get_mut(self.selected) else {
+            return;
+        };
+        let archived = if s.has_conversation() {
+            let old_key = s.key.clone();
+            let _ = self.store.save(&old_key, &s.record_closed(&self.cwd));
+            s.key = crate::store::next_key(s.spec.id, &old_key);
+            true
+        } else {
+            false
+        };
+        let key_before_reset = s.key.clone();
+        if !s.reset() {
+            return;
+        }
+        let sid = s.id;
+        let persist_new = s.has_content();
+        if !archived && !persist_new {
+            self.store.remove(&key_before_reset);
+        }
+        if persist_new {
+            self.persist(sid);
+        }
+        self.trace_overrides.retain(|(id, _)| *id != sid);
+        self.trace_toggles.borrow_mut().clear();
+        self.scroll = 0;
+        self.selection = None;
+        self.question_draft = None;
+        self.clear_search();
+        self.refresh_sidebar_recent();
+        self.request_status_poll(false);
+        self.set_message(if archived {
+            "conversation cleared (previous saved to history)"
+        } else {
+            "conversation cleared"
+        });
     }
 
     /// Spawn the background git & `gh` PR poller (called by the live TUI).
@@ -6256,16 +6336,21 @@ mod tests {
                 .iter()
                 .map(|m| m.command.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["model", "effort", "mode", "task", "history", "sidebar"]
+            vec!["model", "effort", "mode", "task", "history", "sidebar", "clear",]
         );
 
-        // Live `available_commands_update` refreshes the open popup and deduplicates `/model`.
+        // Live `available_commands_update` refreshes the open popup and deduplicates `/model` and `/clear`.
         app.handle_msg(Msg {
             session: 0,
             body: UiMsg::Event(Event::AvailableCommands(vec![
                 AvailableCommand {
                     name: "model".into(),
                     description: "Agent model".into(),
+                    input_hint: None,
+                },
+                AvailableCommand {
+                    name: "clear".into(),
+                    description: "Agent clear".into(),
                     input_hint: None,
                 },
                 AvailableCommand {
@@ -6294,6 +6379,7 @@ mod tests {
                 ("task", true),
                 ("history", true),
                 ("sidebar", true),
+                ("clear", true),
                 ("review", false),
                 ("web", false),
             ]
@@ -7518,5 +7604,124 @@ mod tests {
         assert!(store.load(&cwd).is_empty());
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn slash_clear_archives_conversation_resets_session_and_handles_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("sessions"));
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(cwd.clone(), dir.path().join("wt"), store.clone(), tx);
+
+        let (mut s, _) = Session::detached(0, agent::find("claude").unwrap());
+        s.status = Status::Idle;
+        s.label = Some("oauth".into());
+        s.task = Some("auth".into());
+        s.acp_session_id = Some("acp-old".into());
+        s.models.current = Some("opus".into());
+        s.entries.push(Entry::User("explain auth".into()));
+        s.entries
+            .push(Entry::Agent("here is how auth works".into()));
+        s.queue.push_back("paused follow-up".into());
+        s.usage.apply_update(crate::agent::acp::UsageUpdate {
+            used: 12_000,
+            size: 200_000,
+            cost: None,
+        });
+        let old_key = s.key.clone();
+        app.sessions.push(s);
+        app.scroll = 15;
+        app.search_query = "auth".into();
+        app.trace_overrides.insert((0, 1));
+        app.mode = Mode::Insert;
+
+        // Extra arguments print usage without clearing.
+        type_keys(&mut app, "/clear now");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message(), Some("usage: /clear"));
+        assert_eq!(app.sessions[0].entries.len(), 2);
+
+        // Running session refuses `/clear` and does not queue it.
+        app.sessions[0].status = Status::Running;
+        type_keys(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message(), Some("clear the session between turns"));
+        assert_eq!(app.sessions[0].queue.len(), 1);
+        assert_eq!(app.sessions[0].entries.len(), 2);
+
+        // Starting session also refuses `/clear`.
+        app.sessions[0].status = Status::Starting;
+        type_keys(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message(), Some("agent is still starting"));
+        assert_eq!(app.sessions[0].entries.len(), 2);
+
+        // Idle session clears transcript, usage, queue, scroll, search, trace overrides,
+        // archives previous conversation under old_key, and rotates session key.
+        app.sessions[0].status = Status::Idle;
+        type_keys(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.message(),
+            Some("conversation cleared (previous saved to history)")
+        );
+        let cur = &app.sessions[0];
+        assert!(cur.entries.is_empty());
+        assert!(cur.queue.is_empty());
+        assert!(!cur.usage.has_data());
+        assert_eq!(cur.acp_session_id, None);
+        assert_ne!(cur.key, old_key);
+        assert_eq!(cur.label.as_deref(), Some("oauth"));
+        assert_eq!(cur.task.as_deref(), Some("auth"));
+        assert_eq!(cur.models.current.as_deref(), Some("opus"));
+        assert_eq!(app.scroll, 0);
+        assert!(app.search_query.is_empty());
+        assert!(app.trace_overrides.is_empty());
+        assert!(app.input.text().is_empty());
+
+        // Previous conversation is archived on disk and visible in sidebar recent list.
+        let records = store.load(&cwd);
+        let archived = records
+            .iter()
+            .find(|(k, _)| k == &old_key)
+            .expect("archived");
+        assert!(archived.1.closed);
+        assert_eq!(archived.1.entries.len(), 2);
+        assert_eq!(archived.1.session_id.as_deref(), Some("acp-old"));
+        assert!(app.sidebar_recent.iter().any(|e| e.key == old_key));
+
+        // Clearing an already-empty (or notice-only) session does not archive another record.
+        let key_after_first_clear = app.sessions[0].key.clone();
+        app.sessions[0]
+            .entries
+            .push(Entry::Notice("model: Opus".into()));
+        let count_before = store.load(&cwd).len();
+        type_keys(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message(), Some("conversation cleared"));
+        assert!(app.sessions[0].entries.is_empty());
+        assert_eq!(app.sessions[0].key, key_after_first_clear);
+        assert_eq!(store.load(&cwd).len(), count_before);
+
+        // Clearing a Failed session recovers it cleanly back to Dormant.
+        app.sessions[0].status = Status::Failed;
+        app.sessions[0]
+            .entries
+            .push(Entry::Notice("error: crashed".into()));
+        type_keys(&mut app, "/clear");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.sessions[0].status, Status::Dormant);
+        assert!(app.sessions[0].entries.is_empty());
+
+        // Prefix collisions like `/clearing` are NOT intercepted as `/clear`.
+        app.sessions[0].status = Status::Idle;
+        type_keys(&mut app, "/clearing the cache");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.sessions[0].entries,
+            vec![Entry::User("/clearing the cache".into())]
+        );
     }
 }

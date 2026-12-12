@@ -117,6 +117,23 @@ pub fn new_key(agent: &str) -> String {
     format!("{ms}-{agent}")
 }
 
+/// A fresh, sortable record key guaranteed to differ from `previous` even when
+/// called within the same millisecond.
+pub fn next_key(agent: &str, previous: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let candidate = format!("{now}-{agent}");
+    if candidate != previous {
+        return candidate;
+    }
+    let prev_ts = previous
+        .split_once('-')
+        .and_then(|(n, _)| n.parse::<u128>().ok())
+        .unwrap_or(0);
+    format!("{}-{agent}", prev_ts.max(now).saturating_add(1))
+}
+
 /// Key ordering for `<unix millis>-<agent>` keys: compares the leading numeric
 /// timestamp when present, falling back to lexicographic order.
 fn key_order(key: &str) -> (Option<u128>, &str) {
@@ -723,5 +740,17 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1.pr.as_ref(), Some(&pr));
         assert_eq!(loaded[0].1.updated_at, Some(12_345));
+    }
+
+    #[test]
+    fn next_key_is_distinct_even_within_same_millisecond() {
+        let first = new_key("claude");
+        let second = next_key("claude", &first);
+        let third = next_key("claude", &second);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert!(second.ends_with("-claude"));
+        assert!(third.ends_with("-claude"));
+        assert!(key_order(&second) > key_order(&first));
     }
 }

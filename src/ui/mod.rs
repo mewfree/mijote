@@ -3896,7 +3896,7 @@ fn render_help(f: &mut Frame) {
         row("S-Enter / C-j", "insert newline (also Alt-Enter)"),
         row("C-v / Alt-v", "paste clipboard image (or drop file path)"),
         row("↑/↓  C-x", "edit queued or history · clear queue"),
-        row("/ @  d c y u", "slash, mentions, vim operators & undo"),
+        row("/ @  d c y u", "slash (/clear, …), mentions, vim & undo"),
         Line::from(""),
         heading("commands (Space in normal · C-a anywhere)"),
         pair("n", "new worktree", "N", "new here"),
@@ -6479,7 +6479,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let screen = dump(&term);
-        assert!(screen.contains("/ commands (8)"), "{screen}");
+        assert!(screen.contains("/ commands (9)"), "{screen}");
         assert!(screen.contains("/model"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
         assert!(screen.contains("/effort"), "{screen}");
@@ -6487,6 +6487,7 @@ mod tests {
         assert!(screen.contains("/task"), "{screen}");
         assert!(screen.contains("/history"), "{screen}");
         assert!(screen.contains("/sidebar"), "{screen}");
+        assert!(screen.contains("/clear"), "{screen}");
         assert!(screen.contains("/compact"), "{screen}");
         assert!(screen.contains("Compact conversation history"), "{screen}");
         assert!(screen.contains("/web"), "{screen}");
