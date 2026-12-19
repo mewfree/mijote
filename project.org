@@ -12,6 +12,9 @@ Official =agy= CLI ships a native ACP stdio server (=agy acp=), configured with 
 ** DONE Remove Gemini CLI backend
 Removed =gemini= from =agent::KNOWN= now that Antigravity (=agy acp=) is supported.
 
+** DONE Mistral Vibe backend
+Official =mistral-vibe= CLI ships a native ACP stdio server (=vibe-acp=), configured with =Install::None= in =src/agent/mod.rs= and login-marker checks in =src/agent/install.rs=.
+
 * ACP & backends
 
 ** TODO ACP: authentication

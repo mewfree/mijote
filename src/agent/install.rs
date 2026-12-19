@@ -94,6 +94,7 @@ fn status_with(
                 || exists(".gemini/antigravity-cli")
                 || exists(".gemini")
         }
+        "vibe" => has_env("MISTRAL_API_KEY") || exists(".vibe/.env") || exists(".vibe/config.toml"),
         _ => true,
     };
     if logged_in {
@@ -180,6 +181,7 @@ mod tests {
         let claude = find("claude").unwrap();
         let codex = find("codex").unwrap();
         let agy = find("antigravity").unwrap();
+        let vibe = find("vibe").unwrap();
         let manual = AgentSpec {
             id: "manual-test",
             name: "Manual",
@@ -199,6 +201,10 @@ mod tests {
         );
         assert_eq!(
             status_with(false, agy, None, |_| true),
+            AgentStatus::Missing
+        );
+        assert_eq!(
+            status_with(false, vibe, None, |_| true),
             AgentStatus::Missing
         );
         assert_eq!(
@@ -304,6 +310,44 @@ mod tests {
         std::fs::create_dir(home_dir.path().join(".gemini")).unwrap();
         assert_eq!(
             status_with(true, agy, Some(home_dir.path()), |_| false),
+            AgentStatus::Ready
+        );
+    }
+
+    #[test]
+    fn status_checks_vibe_login_markers() {
+        let vibe = find("vibe").unwrap();
+        let home = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            status_with(true, vibe, Some(home.path()), |_| false),
+            AgentStatus::NeedsLogin
+        );
+        assert_eq!(
+            status_with(true, vibe, None, |_| false),
+            AgentStatus::NeedsLogin
+        );
+        assert_eq!(
+            status_with(true, vibe, Some(home.path()), |k| k == "MISTRAL_API_KEY"),
+            AgentStatus::Ready
+        );
+
+        std::fs::create_dir(home.path().join(".vibe")).unwrap();
+        assert_eq!(
+            status_with(true, vibe, Some(home.path()), |_| false),
+            AgentStatus::NeedsLogin
+        );
+        std::fs::write(home.path().join(".vibe/.env"), "MISTRAL_API_KEY=test\n").unwrap();
+        assert_eq!(
+            status_with(true, vibe, Some(home.path()), |_| false),
+            AgentStatus::Ready
+        );
+
+        let home_cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home_cfg.path().join(".vibe")).unwrap();
+        std::fs::write(home_cfg.path().join(".vibe/config.toml"), "").unwrap();
+        assert_eq!(
+            status_with(true, vibe, Some(home_cfg.path()), |_| false),
             AgentStatus::Ready
         );
     }

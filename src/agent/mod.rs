@@ -65,6 +65,14 @@ pub const KNOWN: &[AgentSpec] = &[
         install: Install::None,
         note: "native ACP subcommand",
     },
+    AgentSpec {
+        id: "vibe",
+        name: "Mistral Vibe",
+        bin: "vibe-acp",
+        args: &[],
+        install: Install::None,
+        note: "native ACP server",
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static AgentSpec> {
