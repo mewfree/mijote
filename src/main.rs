@@ -204,6 +204,29 @@ fn ask(
                 status: Some(s),
                 ..
             } => eprintln!("[tool {id}] {s}"),
+            Event::SubagentUpdated(sub) => {
+                let label = sub
+                    .title
+                    .as_deref()
+                    .or(sub.description.as_deref())
+                    .unwrap_or(&sub.session_id);
+                let state = match &sub.state {
+                    Some(agent::acp::SubagentState::Running) => "running",
+                    Some(agent::acp::SubagentState::RequiresAction) => "waiting",
+                    Some(agent::acp::SubagentState::Idle {
+                        stop_reason: Some(r),
+                        ..
+                    }) => r.as_str(),
+                    Some(agent::acp::SubagentState::Idle { .. }) => "done",
+                    Some(agent::acp::SubagentState::Unknown) | None => "updated",
+                };
+                eprintln!("\n[subagent:{label}] {state}");
+            }
+            Event::SubagentActivity { session_id, event } => {
+                if let Event::ToolCall { title, kind, .. } = *event {
+                    eprintln!("[subagent:{session_id} tool:{kind}] {title}");
+                }
+            }
             Event::UsageUpdated(u) => usage.apply_update(u),
             Event::TurnUsage(t) => usage.apply_tokens(t),
             _ => {}

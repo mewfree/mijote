@@ -4591,6 +4591,14 @@ fn history_matches(item: &HistoryEntry, tokens: &[String]) -> bool {
             || item.preview.to_lowercase().contains(tok)
             || rec.entries.iter().any(|e| match e {
                 Entry::User(t) | Entry::Agent(t) => t.to_lowercase().contains(tok),
+                Entry::Subagent {
+                    title, description, ..
+                } => {
+                    title.to_lowercase().contains(tok)
+                        || description
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(tok))
+                }
                 _ => false,
             })
     })
@@ -6027,6 +6035,7 @@ mod tests {
         app.sessions.push(s);
 
         let req = ElicitationRequest {
+            session_id: None,
             message: "Configure backend".into(),
             fields: vec![
                 QuestionField {
@@ -6167,6 +6176,7 @@ mod tests {
         app.handle_msg(Msg {
             session: 0,
             body: UiMsg::Question(ElicitationRequest {
+                session_id: None,
                 message: "Pick tags".into(),
                 fields: vec![
                     QuestionField {
@@ -6212,6 +6222,7 @@ mod tests {
 
         // Unpaired `*_custom` and required `*_custom` stay standalone fields.
         let standalone_req = ElicitationRequest {
+            session_id: None,
             message: "Custom fields".into(),
             fields: vec![
                 QuestionField {
@@ -6250,6 +6261,7 @@ mod tests {
         app.handle_msg(Msg {
             session: 0,
             body: UiMsg::Question(ElicitationRequest {
+                session_id: None,
                 message: "Port".into(),
                 fields: vec![QuestionField {
                     key: "port".into(),

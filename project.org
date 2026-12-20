@@ -149,3 +149,6 @@ Left session sidebar (=src/ui/mod.rs=, =src/app.rs=, =src/git_status.rs=, =src/s
 
 ** DONE Clear conversation command (=/clear=)
 Local =/clear= slash command (=src/app.rs=, =src/session.rs=, =src/agent/acp.rs=, =src/store.rs=) with autocomplete precedence over agent commands. Archives the prior conversation to history when it has turns, clears the transcript, usage gauge, scroll/search/trace state, and queued prompts, and resets the ACP session in place via warm =session/new= (with transparent process-respawn fallback and active =sessionId= notification filtering) while preserving the agent, worktree, label, task, and model/effort/mode settings.
+
+** DONE ACP: native subagent sessions
+Advertised =clientCapabilities.subagents= in =src/agent/acp.rs=, parsed =subagent_update= / =session_message= / =session_message_chunk=, routed child-session =session/update= traffic (including nested subagents while isolating root session usage/config and clearing child ids on reset), captured =sessionId= on permission and elicitation requests, persisted child transcripts in =Entry::Subagent= (=src/session.rs=), and rendered collapsible subagent blocks with live pulse, nested trees, activity counts, and subagent modal attribution (=src/ui/mod.rs=, =src/main.rs=, =src/app.rs=).

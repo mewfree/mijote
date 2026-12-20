@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::acp::{
     AcpClient, AvailableCommand, CacheTtl, CancelHandle, CostInfo, EffortState, ElicitationRequest,
     ElicitationResponse, Event, ModelState, PermissionRequest, SessionModeState, SteerHandle,
-    StopReason, TokenUsage, ToolContent, UsageUpdate,
+    StopReason, SubagentState, SubagentUpdate, TokenUsage, ToolContent, UsageUpdate,
 };
 use crate::agent::{install, AgentSpec};
 use crate::files::ImageAttachment;
@@ -32,6 +32,16 @@ pub enum Entry {
         status: String,
         #[serde(default)]
         detail: Vec<ToolContent>,
+    },
+    Subagent {
+        session_id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        description: Option<String>,
+        state: SubagentState,
+        #[serde(default)]
+        entries: Vec<Entry>,
     },
     Notice(String),
 }
@@ -721,9 +731,34 @@ impl Session {
     }
 
     /// Whether this session has any conversation entries (user/agent messages,
-    /// thoughts, or tool calls) as opposed to only system notices.
+    /// thoughts, tool calls, or subagents) as opposed to only system notices.
     pub fn has_conversation(&self) -> bool {
         self.entries.iter().any(|e| !matches!(e, Entry::Notice(_)))
+    }
+
+    /// Display label for a child subagent session id, if known in this session.
+    pub fn subagent_label(&self, session_id: &str) -> Option<String> {
+        let Entry::Subagent {
+            session_id: sid,
+            title,
+            description,
+            ..
+        } = find_subagent(&self.entries, session_id)?
+        else {
+            return None;
+        };
+        if !title.is_empty() {
+            Some(title.clone())
+        } else if let Some(desc) = description.as_deref().filter(|d| !d.is_empty()) {
+            Some(desc.to_string())
+        } else {
+            Some(sid.clone())
+        }
+    }
+
+    /// Number of active (`running` or `requires_action`) child subagents in this session.
+    pub fn active_subagent_count(&self) -> usize {
+        count_active_subagents(&self.entries)
     }
 
     /// Human-friendly title: `<label> · <agent>` when renamed, else `<agent>`.
@@ -1319,70 +1354,78 @@ impl Session {
         }
     }
 
-    fn apply_event(&mut self, e: Event) {
-        match e {
-            Event::AgentText(t) => match self.entries.last_mut() {
-                Some(Entry::Agent(s)) => s.push_str(&t),
-                _ => self.entries.push(Entry::Agent(t)),
-            },
-            Event::AgentThought(t) => match self.entries.last_mut() {
-                Some(Entry::Thought(s)) => s.push_str(&t),
-                _ => self.entries.push(Entry::Thought(t)),
-            },
-            Event::ToolCall {
-                id,
-                title,
-                kind,
-                status,
-                content,
-            } => self.entries.push(Entry::Tool {
-                id,
-                title,
-                kind,
-                status,
-                detail: content,
-            }),
-            Event::ToolUpdate {
-                id,
-                title,
-                status,
-                content,
-            } => {
-                if status.is_some() || title.is_some() || !content.is_empty() {
-                    for entry in self.entries.iter_mut().rev() {
-                        if let Entry::Tool {
-                            id: tid,
-                            title: cur_title,
-                            status: cur_status,
-                            detail,
-                            ..
-                        } = entry
-                        {
-                            if *tid == id {
-                                if let Some(new_status) = status {
-                                    *cur_status = new_status;
-                                }
-                                if let Some(new_title) = title {
-                                    if !new_title.is_empty() {
-                                        *cur_title = new_title;
-                                    }
-                                }
-                                if !content.is_empty() {
-                                    *detail = content;
-                                }
-                                break;
-                            }
-                        }
+    fn apply_subagent_update(&mut self, update: SubagentUpdate) {
+        if let Some(Entry::Subagent {
+            title,
+            description,
+            state,
+            ..
+        }) = find_subagent_mut(&mut self.entries, &update.session_id)
+        {
+            if let Some(t) = update.title {
+                *title = t;
+            }
+            if let Some(d) = update.description {
+                *description = Some(d);
+            }
+            if let Some(mut next_state) = update.state {
+                if let (
+                    SubagentState::Idle {
+                        usage: prev_usage,
+                        error: prev_error,
+                        ..
+                    },
+                    SubagentState::Idle {
+                        usage: next_usage,
+                        error: next_error,
+                        ..
+                    },
+                ) = (&state, &mut next_state)
+                {
+                    if next_usage.is_none() {
+                        *next_usage = prev_usage.clone();
+                    }
+                    if next_error.is_none() {
+                        *next_error = prev_error.clone();
                     }
                 }
+                *state = next_state;
             }
-            Event::Plan(items) => {
-                let list = items
-                    .iter()
-                    .map(|i| format!("- {i}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.entries.push(Entry::Notice(format!("plan:\n{list}")));
+            return;
+        }
+        let entry = Entry::Subagent {
+            session_id: update.session_id,
+            title: update.title.unwrap_or_default(),
+            description: update.description,
+            state: update.state.unwrap_or(SubagentState::Running),
+            entries: Vec::new(),
+        };
+        if let Some(parent_sid) = update.parent_session_id {
+            if let Some(Entry::Subagent { entries, .. }) =
+                find_subagent_mut(&mut self.entries, &parent_sid)
+            {
+                entries.push(entry);
+                return;
+            }
+        }
+        self.entries.push(entry);
+    }
+
+    fn apply_event(&mut self, e: Event) {
+        match e {
+            Event::AgentText(_)
+            | Event::AgentThought(_)
+            | Event::ToolCall { .. }
+            | Event::ToolUpdate { .. }
+            | Event::Plan(_)
+            | Event::SessionMessage { .. } => apply_transcript_event(&mut self.entries, e),
+            Event::SubagentUpdated(update) => self.apply_subagent_update(update),
+            Event::SubagentActivity { session_id, event } => {
+                if let Some(Entry::Subagent { entries, .. }) =
+                    find_subagent_mut(&mut self.entries, &session_id)
+                {
+                    apply_transcript_event(entries, *event);
+                }
             }
             Event::ModelChanged(id) => self.note_model(id),
             Event::EffortChanged(id) => self.note_effort(id),
@@ -1474,6 +1517,144 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(WorkerCmd::Quit);
     }
+}
+
+fn apply_transcript_event(entries: &mut Vec<Entry>, e: Event) {
+    match e {
+        Event::AgentText(t) => match entries.last_mut() {
+            Some(Entry::Agent(s)) => s.push_str(&t),
+            _ => entries.push(Entry::Agent(t)),
+        },
+        Event::AgentThought(t) => match entries.last_mut() {
+            Some(Entry::Thought(s)) => s.push_str(&t),
+            _ => entries.push(Entry::Thought(t)),
+        },
+        Event::ToolCall {
+            id,
+            title,
+            kind,
+            status,
+            content,
+        } => entries.push(Entry::Tool {
+            id,
+            title,
+            kind,
+            status,
+            detail: content,
+        }),
+        Event::ToolUpdate {
+            id,
+            title,
+            status,
+            content,
+        } => {
+            if status.is_some() || title.is_some() || !content.is_empty() {
+                for entry in entries.iter_mut().rev() {
+                    if let Entry::Tool {
+                        id: tid,
+                        title: cur_title,
+                        status: cur_status,
+                        detail,
+                        ..
+                    } = entry
+                    {
+                        if *tid == id {
+                            if let Some(new_status) = status {
+                                *cur_status = new_status;
+                            }
+                            if let Some(new_title) = title {
+                                if !new_title.is_empty() {
+                                    *cur_title = new_title;
+                                }
+                            }
+                            if !content.is_empty() {
+                                *detail = content;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Event::Plan(items) => {
+            let list = items
+                .iter()
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            entries.push(Entry::Notice(format!("plan:\n{list}")));
+        }
+        Event::SessionMessage { text, chunk, .. } => {
+            if text.is_empty() {
+                return;
+            }
+            if chunk {
+                match entries.last_mut() {
+                    Some(Entry::User(s)) => s.push_str(&text),
+                    _ => entries.push(Entry::User(text)),
+                }
+            } else {
+                entries.push(Entry::User(text));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_subagent<'a>(entries: &'a [Entry], session_id: &str) -> Option<&'a Entry> {
+    for entry in entries.iter().rev() {
+        if let Entry::Subagent {
+            session_id: sid,
+            entries: children,
+            ..
+        } = entry
+        {
+            if sid == session_id {
+                return Some(entry);
+            }
+            if let Some(found) = find_subagent(children, session_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_subagent_mut<'a>(entries: &'a mut [Entry], session_id: &str) -> Option<&'a mut Entry> {
+    for entry in entries.iter_mut().rev() {
+        let is_match =
+            matches!(entry, Entry::Subagent { session_id: sid, .. } if sid == session_id);
+        if is_match {
+            return Some(entry);
+        }
+        if let Entry::Subagent {
+            entries: children, ..
+        } = entry
+        {
+            if let Some(found) = find_subagent_mut(children, session_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn count_active_subagents(entries: &[Entry]) -> usize {
+    let mut count = 0;
+    for entry in entries {
+        if let Entry::Subagent {
+            state,
+            entries: children,
+            ..
+        } = entry
+        {
+            if state.is_active() {
+                count += 1;
+            }
+            count += count_active_subagents(children);
+        }
+    }
+    count
 }
 
 /// Establish an ACP session on `client`: prefer `session/resume` (no history
@@ -1912,6 +2093,7 @@ mod tests {
     fn question_round_trip_and_cancel() {
         let (mut s, _, question_rx) = Session::detached_with_questions(0, find("claude").unwrap());
         s.apply(UiMsg::Question(ElicitationRequest {
+            session_id: None,
             message: "Pick one".into(),
             fields: vec![],
         }));
@@ -1926,6 +2108,7 @@ mod tests {
         assert_eq!(s.status, Status::Running);
 
         s.apply(UiMsg::Question(ElicitationRequest {
+            session_id: None,
             message: "Another".into(),
             fields: vec![],
         }));
@@ -2916,5 +3099,141 @@ for line in sys.stdin:
         );
 
         let _ = stop_tx.send(());
+    }
+
+    #[test]
+    fn subagent_lifecycle_nesting_resume_and_persistence() {
+        let (mut s, _) = session();
+        s.apply(UiMsg::Event(Event::SubagentUpdated(SubagentUpdate {
+            session_id: "sub-1".into(),
+            parent_session_id: None,
+            title: Some("Explore".into()),
+            description: Some("Scan ACP handlers".into()),
+            can_cancel: Some(false),
+            state: Some(SubagentState::Running),
+        })));
+        assert_eq!(s.active_subagent_count(), 1);
+        assert_eq!(s.subagent_label("sub-1").as_deref(), Some("Explore"));
+
+        s.apply(UiMsg::Event(Event::SubagentActivity {
+            session_id: "sub-1".into(),
+            event: Box::new(Event::SessionMessage {
+                message_id: "m1".into(),
+                text: "Check subagent_update".into(),
+                chunk: false,
+            }),
+        }));
+        s.apply(UiMsg::Event(Event::SubagentActivity {
+            session_id: "sub-1".into(),
+            event: Box::new(Event::ToolCall {
+                id: "t1".into(),
+                title: "Read acp.rs".into(),
+                kind: "read".into(),
+                status: "in_progress".into(),
+                content: vec![],
+            }),
+        }));
+        s.apply(UiMsg::Event(Event::SubagentActivity {
+            session_id: "sub-1".into(),
+            event: Box::new(Event::ToolUpdate {
+                id: "t1".into(),
+                title: None,
+                status: Some("completed".into()),
+                content: vec![ToolContent::Text("ok".into())],
+            }),
+        }));
+        s.apply(UiMsg::Event(Event::SubagentActivity {
+            session_id: "sub-1".into(),
+            event: Box::new(Event::AgentText("Found it.".into())),
+        }));
+
+        // Nested grandchild subagent attaches inside sub-1.
+        s.apply(UiMsg::Event(Event::SubagentUpdated(SubagentUpdate {
+            session_id: "grand-1".into(),
+            parent_session_id: Some("sub-1".into()),
+            title: Some("Helper".into()),
+            description: None,
+            can_cancel: None,
+            state: Some(SubagentState::RequiresAction),
+        })));
+        assert_eq!(s.active_subagent_count(), 2);
+        assert_eq!(s.subagent_label("grand-1").as_deref(), Some("Helper"));
+
+        // Finish both and confirm idle usage persists across follow-up error-only idle patch.
+        s.apply(UiMsg::Event(Event::SubagentUpdated(SubagentUpdate {
+            session_id: "grand-1".into(),
+            parent_session_id: Some("sub-1".into()),
+            title: None,
+            description: None,
+            can_cancel: None,
+            state: Some(SubagentState::Idle {
+                stop_reason: Some("end_turn".into()),
+                error: None,
+                usage: None,
+            }),
+        })));
+        s.apply(UiMsg::Event(Event::SubagentUpdated(SubagentUpdate {
+            session_id: "sub-1".into(),
+            parent_session_id: None,
+            title: None,
+            description: None,
+            can_cancel: None,
+            state: Some(SubagentState::Idle {
+                stop_reason: Some("error".into()),
+                error: None,
+                usage: Some(TokenUsage {
+                    total_tokens: 1500,
+                    input_tokens: 1000,
+                    output_tokens: 500,
+                    ..Default::default()
+                }),
+            }),
+        })));
+        s.apply(UiMsg::Event(Event::SubagentUpdated(SubagentUpdate {
+            session_id: "sub-1".into(),
+            parent_session_id: None,
+            title: None,
+            description: None,
+            can_cancel: None,
+            state: Some(SubagentState::Idle {
+                stop_reason: Some("error".into()),
+                error: Some("rate limited".into()),
+                usage: None,
+            }),
+        })));
+        assert_eq!(s.active_subagent_count(), 0);
+
+        // Verify JSON persistence round-trip through store::Record.
+        let rec = s.record(std::path::Path::new("."));
+        let raw = serde_json::to_string(&rec).unwrap();
+        let back: Record = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.entries.len(), 1);
+        match &back.entries[0] {
+            Entry::Subagent {
+                session_id,
+                title,
+                state,
+                entries,
+                ..
+            } => {
+                assert_eq!(session_id, "sub-1");
+                assert_eq!(title, "Explore");
+                assert!(state.is_failed());
+                assert_eq!(state.error_message(), Some("rate limited"));
+                assert_eq!(state.usage().map(|u| u.total_tokens), Some(1500));
+                assert_eq!(entries.len(), 4);
+                assert!(matches!(&entries[0], Entry::User(p) if p == "Check subagent_update"));
+                assert!(matches!(
+                    &entries[1],
+                    Entry::Tool { status, .. } if status == "completed"
+                ));
+                assert!(matches!(&entries[2], Entry::Agent(t) if t == "Found it."));
+                assert!(matches!(
+                    &entries[3],
+                    Entry::Subagent { session_id, .. } if session_id == "grand-1"
+                ));
+            }
+            other => panic!("expected Entry::Subagent, got {other:?}"),
+        }
     }
 }

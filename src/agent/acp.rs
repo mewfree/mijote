@@ -6,7 +6,7 @@
 //! waits. We advertise no `fs`/`terminal` capabilities, so agents use
 //! their own tools and only talk to us for updates and permissions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -284,6 +284,123 @@ impl CacheTtl {
     }
 }
 
+/// Lifecycle state of an ACP child subagent session (`subagent_update.state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentState {
+    Running,
+    RequiresAction,
+    Idle {
+        #[serde(default)]
+        stop_reason: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
+    },
+    Unknown,
+}
+
+impl SubagentState {
+    fn parse(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        match obj.get("state").and_then(Value::as_str)? {
+            "running" => Some(Self::Running),
+            "requires_action" => Some(Self::RequiresAction),
+            "idle" => Some(Self::Idle {
+                stop_reason: obj
+                    .get("stopReason")
+                    .and_then(non_empty_str)
+                    .map(str::to_string),
+                error: v
+                    .pointer("/error/message")
+                    .and_then(non_empty_str)
+                    .map(str::to_string),
+                usage: obj.get("usage").and_then(TokenUsage::parse),
+            }),
+            "unknown" => Some(Self::Unknown),
+            _ => Some(Self::Unknown),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::RequiresAction)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle {
+                stop_reason: Some(r),
+                ..
+            } if r == "error"
+        ) || matches!(self, Self::Idle { error: Some(_), .. })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle {
+                stop_reason: Some(r),
+                ..
+            } if r == "cancelled"
+        )
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Idle {
+                error: Some(msg), ..
+            } => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn usage(&self) -> Option<&TokenUsage> {
+        match self {
+            Self::Idle { usage: Some(u), .. } => Some(u),
+            _ => None,
+        }
+    }
+}
+
+/// Payload of an ACP `subagent_update` notification announcing or updating a
+/// child subagent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentUpdate {
+    pub session_id: String,
+    /// Parent subagent session id when nested under another subagent; `None`
+    /// for direct children of the root session.
+    pub parent_session_id: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub can_cancel: Option<bool>,
+    pub state: Option<SubagentState>,
+}
+
+impl SubagentUpdate {
+    fn parse(u: &Value, parent_session_id: Option<String>) -> Option<Self> {
+        let session_id = u.get("sessionId").and_then(non_empty_str)?.to_string();
+        let title = u.get("title").and_then(non_empty_str).map(str::to_string);
+        let description = u
+            .get("description")
+            .and_then(non_empty_str)
+            .map(str::to_string);
+        let can_cancel = u.get("capabilities").and_then(Value::as_object).map(|c| {
+            c.get("cancel")
+                .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+        });
+        let state = u.get("state").and_then(SubagentState::parse);
+        Some(Self {
+            session_id,
+            parent_session_id,
+            title,
+            description,
+            can_cancel,
+            state,
+        })
+    }
+}
+
 /// Something the agent told us during a prompt turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -345,6 +462,20 @@ pub enum Event {
         text: String,
         message: String,
     },
+    /// A child subagent session was announced or updated (`subagent_update`).
+    SubagentUpdated(SubagentUpdate),
+    /// A `session/update` notification emitted on a child subagent session.
+    SubagentActivity {
+        session_id: String,
+        event: Box<Event>,
+    },
+    /// A session-directed message (`session_message` / `session_message_chunk`,
+    /// e.g. the delegation prompt sent to a child subagent).
+    SessionMessage {
+        message_id: String,
+        text: String,
+        chunk: bool,
+    },
     /// An update type we don't model yet (kept so nothing is silently lost).
     Other(String),
 }
@@ -393,6 +524,7 @@ pub struct QuestionField {
 /// An ACP `elicitation/create` (form mode) request asking the user questions mid-turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ElicitationRequest {
+    pub session_id: Option<String>,
     pub message: String,
     pub fields: Vec<QuestionField>,
 }
@@ -434,6 +566,7 @@ pub struct PermissionDiff {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PermissionRequest {
+    pub session_id: Option<String>,
     pub tool_call_id: String,
     pub title: Option<String>,
     pub kind: Option<String>,
@@ -853,6 +986,8 @@ pub struct AcpClient {
     commands: Vec<AvailableCommand>,
     usage: Option<UsageUpdate>,
     active_session_id: Option<String>,
+    /// Child subagent session ids announced under `active_session_id`.
+    subagent_sessions: HashSet<String>,
     embedded_context: bool,
     supports_image: bool,
     supports_steering: bool,
@@ -898,6 +1033,7 @@ impl AcpClient {
             commands: Vec::new(),
             usage: None,
             active_session_id: None,
+            subagent_sessions: HashSet::new(),
             embedded_context: false,
             supports_image: false,
             supports_steering: false,
@@ -1024,6 +1160,39 @@ impl AcpClient {
         }
     }
 
+    fn dispatch_session_update(&mut self, params: &Value, on_event: &mut dyn FnMut(Event)) {
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        let got_sid = params.get("sessionId").and_then(Value::as_str);
+        let is_root = self.matches_active_session(params);
+        let child_sid = if is_root {
+            None
+        } else {
+            got_sid.filter(|sid| self.subagent_sessions.contains(*sid))
+        };
+        if !is_root && child_sid.is_none() {
+            return;
+        }
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("subagent_update") {
+            let parent_sid = child_sid.map(str::to_string);
+            if let Some(sub) = SubagentUpdate::parse(update, parent_sid) {
+                self.subagent_sessions.insert(sub.session_id.clone());
+                on_event(Event::SubagentUpdated(sub));
+            }
+            return;
+        }
+        if let Some(sid) = child_sid {
+            let ev = parse_update(update);
+            on_event(Event::SubagentActivity {
+                session_id: sid.to_string(),
+                event: Box::new(ev),
+            });
+            return;
+        }
+        self.handle_session_update(update, on_event);
+    }
+
     fn dispatch_idle_stdout(
         &mut self,
         msg: Value,
@@ -1037,11 +1206,7 @@ impl AcpClient {
                 }
             }
             (Some("session/update"), None) => {
-                if self.matches_active_session(&msg["params"]) {
-                    if let Some(update) = msg.pointer("/params/update") {
-                        self.handle_session_update(update, on_event);
-                    }
-                }
+                self.dispatch_session_update(&msg["params"], on_event);
             }
             (Some("_claude/sdkMessage"), None) => {
                 if self.matches_active_session(&msg["params"]) {
@@ -1152,11 +1317,7 @@ impl AcpClient {
                 }
                 // Notification.
                 (Some("session/update"), None) => {
-                    if self.matches_active_session(&msg["params"]) {
-                        if let Some(update) = msg.pointer("/params/update") {
-                            self.handle_session_update(update, on_event);
-                        }
-                    }
+                    self.dispatch_session_update(&msg["params"], on_event);
                 }
                 (Some("_claude/sdkMessage"), None) => {
                     if self.matches_active_session(&msg["params"]) {
@@ -1213,6 +1374,7 @@ impl AcpClient {
                     "elicitation": {
                         "form": {},
                     },
+                    "subagents": {},
                 },
                 "clientInfo": {
                     "name": "mijote",
@@ -1277,6 +1439,7 @@ impl AcpClient {
 
     fn reset_session_state(&mut self) {
         self.active_session_id = None;
+        self.subagent_sessions.clear();
         self.commands.clear();
         self.usage = None;
         self.models = ModelState::default();
@@ -1713,8 +1876,60 @@ fn parse_update(u: &Value) -> Event {
             Some(usage) => Event::UsageUpdated(usage),
             None => Event::Other(kind),
         },
+        "subagent_update" => match SubagentUpdate::parse(u, None) {
+            Some(sub) => Event::SubagentUpdated(sub),
+            None => Event::Other(kind),
+        },
+        "session_message" => Event::SessionMessage {
+            message_id: str_of(u, "messageId"),
+            text: extract_content_text(u.get("content")),
+            chunk: false,
+        },
+        "session_message_chunk" => Event::SessionMessage {
+            message_id: str_of(u, "messageId"),
+            text: extract_content_text(u.get("content")),
+            chunk: true,
+        },
         _ => Event::Other(kind),
     }
+}
+
+fn extract_content_text(v: Option<&Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(arr) = v.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| {
+                let is_text = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "text");
+                if is_text {
+                    item.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        return parts.join("\n");
+    }
+    if let Some(obj) = v.as_object() {
+        let is_text = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t == "text");
+        if is_text {
+            return obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+    String::new()
 }
 
 fn parse_available_commands(v: &Value) -> Vec<AvailableCommand> {
@@ -2003,6 +2218,10 @@ fn parse_permission(p: &Value) -> PermissionRequest {
     };
 
     PermissionRequest {
+        session_id: p
+            .get("sessionId")
+            .and_then(non_empty_str)
+            .map(str::to_string),
         tool_call_id: tc
             .and_then(|t| t.get("toolCallId"))
             .and_then(Value::as_str)
@@ -2072,7 +2291,14 @@ fn parse_elicitation(p: &Value) -> Option<ElicitationRequest> {
         })
         .collect();
 
-    Some(ElicitationRequest { message, fields })
+    Some(ElicitationRequest {
+        session_id: p
+            .get("sessionId")
+            .and_then(non_empty_str)
+            .map(str::to_string),
+        message,
+        fields,
+    })
 }
 
 /// Keep indexed `question_<n>` and `question_<n>_custom` keys in numeric order
@@ -3916,5 +4142,206 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(stop, StopReason::EndTurn);
         assert_eq!(texts, vec!["clean"]);
+    }
+
+    #[test]
+    fn subagent_capability_routing_nested_permissions_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+import json, sys
+
+session_num = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        caps = msg.get("params", {}).get("clientCapabilities", {})
+        has_sub = isinstance(caps.get("subagents"), dict)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "sub-ok" if has_sub else "no-sub"}
+            }
+        }), flush=True)
+    elif m == "session/new":
+        session_num += 1
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"root-{session_num}"}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if sid == "root-1":
+            # Announce child subagent on root-1.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"root-1",
+                "update":{
+                    "sessionUpdate":"subagent_update",
+                    "sessionId":"sub-1",
+                    "title":"research (Explore)",
+                    "description":"Inspect ACP client",
+                    "capabilities":{"cancel":{}},
+                    "state":{"state":"running"}
+                }
+            }}), flush=True)
+            # Deliver prompt as session_message (array form) + tool + text + usage on child.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"sub-1",
+                "update":{
+                    "sessionUpdate":"session_message",
+                    "messageId":"m1",
+                    "senderSessionId":"root-1",
+                    "recipientSessionId":"sub-1",
+                    "content":[{"type":"text","text":"Find subagent handling"}]
+                }
+            }}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"sub-1",
+                "update":{
+                    "sessionUpdate":"tool_call",
+                    "toolCallId":"ct1",
+                    "title":"Grep subagent",
+                    "kind":"search",
+                    "status":"in_progress"
+                }
+            }}), flush=True)
+            # Child usage_update must not pollute root client.usage().
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"sub-1",
+                "update":{"sessionUpdate":"usage_update","used":1234,"size":200000}
+            }}), flush=True)
+            # Nested grandchild announced on sub-1.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"sub-1",
+                "update":{
+                    "sessionUpdate":"subagent_update",
+                    "sessionId":"grand-1",
+                    "title":"leaf",
+                    "state":{"state":"running"}
+                }
+            }}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"grand-1",
+                "update":{
+                    "sessionUpdate":"session_message_chunk",
+                    "messageId":"gm1",
+                    "content":{"type":"text","text":"deep prompt"}
+                }
+            }}), flush=True)
+            # Permission request tagged with child sessionId.
+            print(json.dumps({"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{
+                "sessionId":"sub-1",
+                "toolCall":{"toolCallId":"ct2","title":"Run cargo test","kind":"execute"},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }}), flush=True)
+            _reply = sys.stdin.readline()
+            # Finish child with usage.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"root-1",
+                "update":{
+                    "sessionUpdate":"subagent_update",
+                    "sessionId":"sub-1",
+                    "state":{
+                        "state":"idle",
+                        "stopReason":"end_turn",
+                        "usage":{"totalTokens":4200,"inputTokens":3000,"outputTokens":1200}
+                    }
+                }
+            }}), flush=True)
+            # Unregistered sessionId should be dropped.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"unknown-sid",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignored"}}
+            }}), flush=True)
+        else:
+            # After reset to root-2, stale child sub-1 updates must be ignored.
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"sub-1",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale-child"}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"root-2",
+                "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh-root"}}
+            }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        let mut client = AcpClient::spawn("python3", &["-c", script], dir.path()).unwrap();
+        assert_eq!(client.initialize().unwrap(), "sub-ok");
+
+        let s1 = client.new_session(dir.path()).unwrap();
+        let mut events = Vec::new();
+        let mut perm_sids = Vec::new();
+        let stop = client
+            .prompt(
+                &s1,
+                "investigate",
+                |ev| events.push(ev),
+                |req| {
+                    perm_sids.push(req.session_id.clone());
+                    Some("allow".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+        assert!(client.usage().is_none(), "child usage must not affect root");
+        assert_eq!(perm_sids, vec![Some("sub-1".to_string())]);
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentUpdated(u)
+                if u.session_id == "sub-1"
+                    && u.parent_session_id.is_none()
+                    && u.title.as_deref() == Some("research (Explore)")
+                    && u.description.as_deref() == Some("Inspect ACP client")
+                    && u.can_cancel == Some(true)
+                    && u.state == Some(SubagentState::Running)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentActivity { session_id, event }
+                if session_id == "sub-1"
+                    && matches!(event.as_ref(), Event::SessionMessage { text, chunk: false, .. } if text == "Find subagent handling")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentActivity { session_id, event }
+                if session_id == "sub-1"
+                    && matches!(event.as_ref(), Event::ToolCall { id, title, .. } if id == "ct1" && title == "Grep subagent")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentUpdated(u)
+                if u.session_id == "grand-1" && u.parent_session_id.as_deref() == Some("sub-1")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentActivity { session_id, event }
+                if session_id == "grand-1"
+                    && matches!(event.as_ref(), Event::SessionMessage { text, chunk: true, .. } if text == "deep prompt")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SubagentUpdated(u)
+                if u.session_id == "sub-1"
+                    && matches!(
+                        &u.state,
+                        Some(SubagentState::Idle {
+                            stop_reason: Some(r),
+                            usage: Some(tok),
+                            ..
+                        }) if r == "end_turn" && tok.total_tokens == 4200
+                    )
+        )));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::AgentText(t) if t == "ignored")));
+
+        // Resetting to a new root session forgets old subagent ids.
+        let s2 = client.new_session(dir.path()).unwrap();
+        let mut after_reset = Vec::new();
+        client
+            .prompt(&s2, "next", |ev| after_reset.push(ev), |_| None)
+            .unwrap();
+        assert_eq!(after_reset, vec![Event::AgentText("fresh-root".into())]);
     }
 }

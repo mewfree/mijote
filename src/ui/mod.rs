@@ -24,7 +24,9 @@ mod markdown;
 pub use graphics::GraphicsMode;
 pub use graphics::{KittyGraphics, ScreenThumb, DEFAULT_THUMB_COLS, THUMB_ROWS, THUMB_STRIP_ROWS};
 
-use crate::agent::acp::{CostInfo, ElicitationRequest, FieldKind, TokenUsage, ToolContent};
+use crate::agent::acp::{
+    CostInfo, ElicitationRequest, FieldKind, SubagentState, TokenUsage, ToolContent,
+};
 use crate::agent::install::AgentStatus;
 use crate::app::{
     App, Confirm, FieldDraft, MentionPopup, Mode, QuestionDraft, SidebarHit, SidebarHitAction,
@@ -1966,6 +1968,384 @@ fn render_trace_summary(
     Line::from(spans)
 }
 
+fn subagent_glyph(s: &Session, state: &SubagentState) -> (&'static str, Color) {
+    match state {
+        SubagentState::Running => {
+            if !matches!(s.status, Status::Failed | Status::Dormant) {
+                (spinner(s), ACCENT)
+            } else {
+                ("○", WARN)
+            }
+        }
+        SubagentState::RequiresAction => ("◆", WARN),
+        SubagentState::Idle { .. } => {
+            if state.is_failed() {
+                ("✗", ERR)
+            } else if state.is_cancelled() {
+                ("⊘", WARN)
+            } else {
+                ("✓", OK)
+            }
+        }
+        SubagentState::Unknown => ("?", Color::DarkGray),
+    }
+}
+
+fn count_subagent_activity(entries: &[Entry]) -> (usize, usize) {
+    let mut tools = 0;
+    let mut subagents = 0;
+    for e in entries {
+        match e {
+            Entry::Tool { .. } => tools += 1,
+            Entry::Subagent { .. } => subagents += 1,
+            _ => {}
+        }
+    }
+    (tools, subagents)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_subagent_header(
+    s: &Session,
+    session_id: &str,
+    title: &str,
+    description: Option<&str>,
+    state: &SubagentState,
+    entries: &[Entry],
+    arrow: Option<&'static str>,
+    depth: usize,
+    width: usize,
+) -> Line<'static> {
+    let (g, c) = subagent_glyph(s, state);
+    let indent = "  ".repeat(depth);
+    let lead = match arrow {
+        Some(a) => format!("  {indent}{a} "),
+        None => format!("  {indent}  "),
+    };
+    let badge = "subagent · ";
+    let primary = if !title.is_empty() {
+        title
+    } else if let Some(d) = description.filter(|d| !d.is_empty()) {
+        d
+    } else {
+        session_id
+    };
+    let desc_part = description
+        .filter(|d| !d.is_empty() && *d != primary)
+        .map(|d| format!(" — {d}"))
+        .unwrap_or_default();
+
+    let (tool_count, sub_count) = count_subagent_activity(entries);
+    let mut meta_parts: Vec<String> = Vec::new();
+    if tool_count == 1 {
+        meta_parts.push("1 tool".to_string());
+    } else if tool_count > 1 {
+        meta_parts.push(format!("{tool_count} tools"));
+    }
+    if sub_count == 1 {
+        meta_parts.push("1 subagent".to_string());
+    } else if sub_count > 1 {
+        meta_parts.push(format!("{sub_count} subagents"));
+    }
+    if let Some(u) = state.usage().filter(|u| u.total_tokens > 0) {
+        meta_parts.push(format!("{} tok", format_tokens(u.total_tokens)));
+    }
+    let meta_suffix = if meta_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", meta_parts.join(" · "))
+    };
+    let (state_suffix, state_style) = match state {
+        SubagentState::RequiresAction => (" · waiting for input", Style::new().fg(WARN)),
+        SubagentState::Idle { .. } if state.is_failed() => (" · failed", Style::new().fg(ERR)),
+        SubagentState::Idle { .. } if state.is_cancelled() => {
+            (" · cancelled", Style::new().fg(WARN))
+        }
+        _ => ("", DIM),
+    };
+
+    let fixed_w = lead.chars().count()
+        + 2
+        + badge.chars().count()
+        + meta_suffix.chars().count()
+        + state_suffix.chars().count();
+    let room = width.saturating_sub(fixed_w).max(1);
+    let full_label = format!("{primary}{desc_part}");
+    let fitted = fit(&full_label, room);
+    let primary_chars = primary.chars().count();
+
+    let mut spans = vec![
+        Span::styled(lead, DIM),
+        Span::styled(format!("{g} "), Style::new().fg(c)),
+        Span::styled(badge, Style::new().fg(ACCENT)),
+    ];
+    if !desc_part.is_empty() && fitted.chars().count() > primary_chars {
+        let split_byte = fitted
+            .char_indices()
+            .nth(primary_chars)
+            .map_or(fitted.len(), |(idx, _)| idx);
+        spans.push(Span::styled(fitted[..split_byte].to_string(), BOLD));
+        spans.push(Span::styled(fitted[split_byte..].to_string(), DIM));
+    } else {
+        spans.push(Span::styled(fitted, BOLD));
+    }
+    if !meta_suffix.is_empty() {
+        spans.push(Span::styled(meta_suffix, DIM));
+    }
+    if !state_suffix.is_empty() {
+        spans.push(Span::styled(state_suffix, state_style));
+    }
+    Line::from(spans)
+}
+
+fn render_subagent_pulse(
+    s: &Session,
+    entries: &[Entry],
+    bar: &str,
+    width: usize,
+) -> Option<Line<'static>> {
+    let bar_w = bar.chars().count();
+    let room = width.saturating_sub(bar_w).max(1);
+    for entry in entries.iter().rev() {
+        match entry {
+            Entry::Tool {
+                title,
+                kind,
+                status,
+                ..
+            } => {
+                let (g, c) = tool_glyph(s, status);
+                let kind_txt = if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {kind}")
+                };
+                let title_room = room.saturating_sub(2 + kind_txt.chars().count()).max(1);
+                let mut spans = vec![
+                    Span::styled(bar.to_string(), DIM),
+                    Span::styled(format!("{g} "), Style::new().fg(c)),
+                    Span::raw(fit(title, title_room)),
+                ];
+                if !kind_txt.is_empty() {
+                    spans.push(Span::styled(kind_txt, DIM));
+                }
+                return Some(Line::from(spans));
+            }
+            Entry::Thought(t) => {
+                if let Some(latest) = t.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    let thought_room = room.saturating_sub(2).max(1);
+                    return Some(Line::from(vec![
+                        Span::styled(bar.to_string(), DIM),
+                        Span::styled("┊ ", DIM),
+                        Span::styled(
+                            fit(latest, thought_room),
+                            DIM.add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
+            Entry::Agent(t) => {
+                if let Some(latest) = t.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    return Some(Line::from(vec![
+                        Span::styled(bar.to_string(), DIM),
+                        Span::styled(fit(latest, room), DIM),
+                    ]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_subagent_block(
+    s: &Session,
+    session_id: &str,
+    title: &str,
+    description: Option<&str>,
+    state: &SubagentState,
+    entries: &[Entry],
+    expanded: bool,
+    depth: usize,
+    width: usize,
+    cwd: Option<&Path>,
+    out: &mut Vec<Line<'static>>,
+    links: &mut Vec<markdown::LinkSpan>,
+) {
+    let arrow = if depth == 0 {
+        Some(if expanded { "▾" } else { "▸" })
+    } else {
+        None
+    };
+    out.push(render_subagent_header(
+        s,
+        session_id,
+        title,
+        description,
+        state,
+        entries,
+        arrow,
+        depth,
+        width,
+    ));
+
+    let bar = format!("    {}│ ", "  ".repeat(depth));
+    let bar_w = bar.chars().count();
+    let body_w = width.saturating_sub(bar_w).max(1);
+
+    if !expanded {
+        if state.is_active() {
+            if let Some(pulse) = render_subagent_pulse(s, entries, &bar, width) {
+                out.push(pulse);
+            }
+        }
+        if let Some(err) = state.error_message() {
+            out.push(Line::from(vec![
+                Span::styled(bar, DIM),
+                Span::styled(fit(&format!("error: {err}"), body_w), Style::new().fg(ERR)),
+            ]));
+        }
+        return;
+    }
+
+    if entries.is_empty() && state.error_message().is_none() {
+        out.push(Line::from(vec![
+            Span::styled(bar, DIM),
+            Span::styled("(no output yet)", DIM),
+        ]));
+        return;
+    }
+
+    for entry in entries {
+        match entry {
+            Entry::User(prompt) => {
+                let prefix = "prompt: ";
+                let first_w = body_w.saturating_sub(prefix.chars().count()).max(1);
+                let mut wrapped = wrap(prompt, first_w);
+                if wrapped.is_empty() {
+                    wrapped.push(String::new());
+                }
+                for (idx, line) in wrapped.into_iter().enumerate() {
+                    if idx == 0 {
+                        out.push(Line::from(vec![
+                            Span::styled(bar.clone(), DIM),
+                            Span::styled(prefix, Style::new().fg(ACCENT)),
+                            Span::raw(line),
+                        ]));
+                    } else {
+                        out.push(Line::from(vec![
+                            Span::styled(bar.clone(), DIM),
+                            Span::raw(format!("{}{line}", " ".repeat(prefix.chars().count()))),
+                        ]));
+                    }
+                }
+            }
+            Entry::Thought(t) => {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    let thought_w = body_w.saturating_sub(2).max(1);
+                    for l in wrap(trimmed, thought_w) {
+                        out.push(Line::from(vec![
+                            Span::styled(bar.clone(), DIM),
+                            Span::styled("┊ ", DIM),
+                            Span::styled(l, DIM.add_modifier(Modifier::ITALIC)),
+                        ]));
+                    }
+                }
+            }
+            Entry::Tool {
+                title,
+                kind,
+                status,
+                detail,
+                ..
+            } => {
+                let (g, c) = tool_glyph(s, status);
+                let kind_txt = if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {kind}")
+                };
+                let title_room = body_w.saturating_sub(2 + kind_txt.chars().count()).max(1);
+                let mut spans = vec![
+                    Span::styled(bar.clone(), DIM),
+                    Span::styled(format!("{g} "), Style::new().fg(c)),
+                    Span::raw(fit(title, title_room)),
+                ];
+                if !kind_txt.is_empty() {
+                    spans.push(Span::styled(kind_txt, DIM));
+                }
+                out.push(Line::from(spans));
+                if !detail.is_empty() {
+                    let mut detail_lines = Vec::new();
+                    render_tool_detail(detail, body_w, &mut detail_lines);
+                    for dl in detail_lines {
+                        let mut dspans = vec![Span::styled(bar.clone(), DIM)];
+                        dspans.extend(dl.spans);
+                        out.push(Line::from(dspans));
+                    }
+                }
+            }
+            Entry::Agent(t) => {
+                let base_line = out.len();
+                let rendered = markdown::render_with_links(t, body_w, cwd);
+                for l in rendered.lines {
+                    let mut spans = vec![Span::styled(bar.clone(), DIM)];
+                    spans.extend(l.spans);
+                    out.push(Line::from(spans));
+                }
+                let bar_u16 = u16::try_from(bar_w).unwrap_or(u16::MAX);
+                for mut ls in rendered.links {
+                    ls.line += base_line;
+                    ls.start_col = ls.start_col.saturating_add(bar_u16);
+                    ls.end_col = ls.end_col.saturating_add(bar_u16);
+                    links.push(ls);
+                }
+            }
+            Entry::Notice(t) => {
+                for l in wrap(t, body_w) {
+                    out.push(Line::from(vec![
+                        Span::styled(bar.clone(), DIM),
+                        Span::styled(l, Style::new().fg(ERR)),
+                    ]));
+                }
+            }
+            Entry::Subagent {
+                session_id: child_sid,
+                title: child_title,
+                description: child_desc,
+                state: child_state,
+                entries: child_entries,
+            } => {
+                render_subagent_block(
+                    s,
+                    child_sid,
+                    child_title,
+                    child_desc.as_deref(),
+                    child_state,
+                    child_entries,
+                    true,
+                    depth + 1,
+                    width,
+                    cwd,
+                    out,
+                    links,
+                );
+            }
+        }
+    }
+
+    if let Some(err) = state.error_message() {
+        for l in wrap(&format!("error: {err}"), body_w) {
+            out.push(Line::from(vec![
+                Span::styled(bar.clone(), DIM),
+                Span::styled(l, Style::new().fg(ERR)),
+            ]));
+        }
+    }
+}
+
 #[cfg(test)]
 fn transcript_lines(s: &Session, width: usize, show_trace: bool) -> Vec<Line<'static>> {
     transcript_lines_with_links(s, width, |_| show_trace, None).lines
@@ -2024,6 +2404,31 @@ fn transcript_lines_with_links(
             }
             Entry::Notice(t) => {
                 out.extend(prose(t, "  ▎ ", Style::new().fg(ERR), Style::new().fg(ERR)));
+                out.push(Line::from(""));
+                i += 1;
+            }
+            Entry::Subagent {
+                session_id,
+                title,
+                description,
+                state,
+                entries,
+            } => {
+                toggles.push((out.len(), i));
+                render_subagent_block(
+                    s,
+                    session_id,
+                    title,
+                    description.as_deref(),
+                    state,
+                    entries,
+                    is_expanded(i),
+                    0,
+                    width,
+                    cwd,
+                    &mut out,
+                    &mut links,
+                );
                 out.push(Line::from(""));
                 i += 1;
             }
@@ -2203,10 +2608,34 @@ fn activity_line(s: &Session) -> Option<Line<'static>> {
             };
             Some(Line::styled(msg, DIM))
         }
-        Status::Running => Some(Line::from(vec![
-            Span::styled(format!("  {} ", spinner(s)), Style::new().fg(ACCENT)),
-            Span::styled(format!("working… {}", elapsed(s)), DIM),
-        ])),
+        Status::Running => {
+            let sub_n = s.active_subagent_count();
+            let sub_note = match sub_n {
+                0 => String::new(),
+                1 => " · 1 subagent".to_string(),
+                n => format!(" · {n} subagents"),
+            };
+            Some(Line::from(vec![
+                Span::styled(format!("  {} ", spinner(s)), Style::new().fg(ACCENT)),
+                Span::styled(format!("working… {}{sub_note}", elapsed(s)), DIM),
+            ]))
+        }
+        Status::Idle => {
+            let sub_n = s.active_subagent_count();
+            if sub_n > 0 {
+                let label = if sub_n == 1 {
+                    "1 background subagent running…".to_string()
+                } else {
+                    format!("{sub_n} background subagents running…")
+                };
+                Some(Line::from(vec![
+                    Span::styled(format!("  {} ", spinner(s)), Style::new().fg(ACCENT)),
+                    Span::styled(label, DIM),
+                ]))
+            } else {
+                None
+            }
+        }
         Status::AwaitingPermission => Some(Line::styled(
             "  ◆ waiting for your permission",
             Style::new().fg(ASK),
@@ -4476,6 +4905,16 @@ fn render_permission(f: &mut Frame, s: &Session) {
     };
 
     let mut detail_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(label) = req
+        .session_id
+        .as_deref()
+        .and_then(|sid| s.subagent_label(sid))
+    {
+        detail_lines.push(Line::styled(
+            fit(&format!("subagent: {label}"), inner_w),
+            Style::new().fg(ACCENT),
+        ));
+    }
     for loc in &req.locations {
         detail_lines.push(Line::styled(fit(loc, inner_w), Style::new().fg(CODE_FG)));
     }
@@ -4774,6 +5213,17 @@ fn render_question(f: &mut Frame, app: &App, s: &Session, req: &ElicitationReque
     let mut focus_start: usize = 0;
     let mut focus_end: usize = 0;
     let mut text_cursor: Option<(usize, u16)> = None;
+
+    if let Some(label) = req
+        .session_id
+        .as_deref()
+        .and_then(|sid| s.subagent_label(sid))
+    {
+        lines.push(Line::styled(
+            fit(&format!("subagent: {label}"), inner_w),
+            Style::new().fg(ACCENT),
+        ));
+    }
 
     if !req.message.is_empty() {
         for l in wrap(&req.message, inner_w) {
@@ -6033,6 +6483,7 @@ mod tests {
         app.sessions.push(s1);
 
         let req = ElicitationRequest {
+            session_id: None,
             message: "Which transport?".into(),
             fields: vec![
                 QuestionField {
@@ -6104,6 +6555,7 @@ mod tests {
         app.sessions.push(s0);
 
         let req = ElicitationRequest {
+            session_id: None,
             message: "Choose how the migration should proceed when dealing with long identifiers and schemas END_OF_MESSAGE".into(),
             fields: vec![
                 QuestionField {
@@ -6235,6 +6687,7 @@ mod tests {
         app.sessions.push(s0);
 
         let req = ElicitationRequest {
+            session_id: None,
             message: "Pick an option".into(),
             fields: vec![
                 QuestionField {
@@ -7643,5 +8096,115 @@ mod tests {
         narrow.draw(|f| render(f, &app)).unwrap();
         let narrow_screen = dump(&narrow);
         assert!(!narrow_screen.contains("ACTIVE (2)"), "{narrow_screen}");
+    }
+
+    #[test]
+    fn subagent_renders_collapsed_pulse_expanded_tree_activity_and_modal_attribution() {
+        use crate::agent::acp::{PermissionOption, PermissionRequest};
+
+        let (mut s, _) = Session::detached(0, find("claude").unwrap());
+        s.status = Status::Running;
+        s.entries.push(Entry::User("investigate".into()));
+        s.entries.push(Entry::Subagent {
+            session_id: "sub-1".into(),
+            title: "Explore".into(),
+            description: Some("Scan ACP handlers".into()),
+            state: SubagentState::Running,
+            entries: vec![
+                Entry::User("Inspect acp.rs".into()),
+                Entry::Tool {
+                    id: "t1".into(),
+                    title: "Read src/agent/acp.rs".into(),
+                    kind: "read".into(),
+                    status: "in_progress".into(),
+                    detail: vec![ToolContent::Text("fn parse_update".into())],
+                },
+                Entry::Agent("Found the update parser.".into()),
+                Entry::Subagent {
+                    session_id: "grand-1".into(),
+                    title: "Helper".into(),
+                    description: None,
+                    state: SubagentState::Idle {
+                        stop_reason: Some("end_turn".into()),
+                        error: None,
+                        usage: Some(TokenUsage {
+                            total_tokens: 2400,
+                            input_tokens: 1800,
+                            output_tokens: 600,
+                            ..Default::default()
+                        }),
+                    },
+                    entries: vec![Entry::Agent("Nested summary.".into())],
+                },
+            ],
+        });
+
+        // Collapsed view shows subagent header + active pulse without full prompt/detail.
+        let collapsed = transcript_lines(&s, 90, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(collapsed.contains("▸"), "{collapsed}");
+        assert!(collapsed.contains("subagent · Explore"), "{collapsed}");
+        assert!(collapsed.contains("Scan ACP handlers"), "{collapsed}");
+        assert!(collapsed.contains("1 tool · 1 subagent"), "{collapsed}");
+        assert!(
+            collapsed.contains("Found the update parser."),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("prompt: Inspect acp.rs"), "{collapsed}");
+
+        // Activity line mentions active subagent count while running.
+        let act = activity_line(&s).unwrap().to_string();
+        assert!(act.contains("1 subagent"), "{act}");
+
+        // Idle session with a running background subagent still shows activity.
+        s.status = Status::Idle;
+        let bg_act = activity_line(&s).unwrap().to_string();
+        assert!(bg_act.contains("1 background subagent running"), "{bg_act}");
+
+        // Expanded view reveals prompt, tool + detail, markdown reply, and nested subagent.
+        let expanded = transcript_lines(&s, 90, true)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("▾"), "{expanded}");
+        assert!(expanded.contains("prompt: Inspect acp.rs"), "{expanded}");
+        assert!(expanded.contains("Read src/agent/acp.rs"), "{expanded}");
+        assert!(expanded.contains("fn parse_update"), "{expanded}");
+        assert!(expanded.contains("subagent · Helper"), "{expanded}");
+        assert!(expanded.contains("2.4k tok"), "{expanded}");
+        assert!(expanded.contains("Nested summary."), "{expanded}");
+
+        // Permission modal attributes requests coming from a child subagent.
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            PathBuf::from("/work"),
+            PathBuf::from("/wt"),
+            crate::store::Store::new(tempfile::tempdir().unwrap().keep()),
+            tx,
+        );
+        s.status = Status::AwaitingPermission;
+        s.pending = Some(PermissionRequest {
+            session_id: Some("sub-1".into()),
+            tool_call_id: "t2".into(),
+            title: Some("Run cargo test".into()),
+            kind: Some("execute".into()),
+            options: vec![PermissionOption {
+                id: "ok".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+            ..Default::default()
+        });
+        app.sessions.push(s);
+
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let screen = dump(&term);
+        assert!(screen.contains("subagent: Explore"), "{screen}");
+        assert!(screen.contains("Run cargo test"), "{screen}");
     }
 }
