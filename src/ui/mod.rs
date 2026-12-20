@@ -29,8 +29,8 @@ use crate::agent::acp::{
 };
 use crate::agent::install::AgentStatus;
 use crate::app::{
-    App, Confirm, FieldDraft, MentionPopup, Mode, ModelField, QuestionDraft, SidebarHit,
-    SidebarHitAction, SidebarItem, SlashPopup,
+    is_effort_extra_option, App, Confirm, FieldDraft, MentionPopup, Mode, ModelField,
+    QuestionDraft, SidebarHit, SidebarHitAction, SidebarItem, SlashPopup,
 };
 use crate::git_status::{ChecksState, PrInfo, PrState, ReviewState};
 use crate::session::{CacheStatus, Entry, Session, SessionUsage, Status};
@@ -4202,6 +4202,19 @@ fn render_models(f: &mut Frame, app: &App) {
     let width = if sub_rows > 0 { 68 } else { 56 };
     let area = centered(f.area(), width, height);
 
+    let step_label = match app.active_model_step_field() {
+        Some(ModelField::Effort) => "effort",
+        Some(ModelField::ExtraConfig(id))
+            if extra_opts
+                .iter()
+                .find(|o| o.id == id)
+                .is_some_and(is_effort_extra_option) =>
+        {
+            "effort"
+        }
+        _ => "adjust",
+    };
+
     let hints = if app.model_search_active {
         hint_line(&[
             ("↑/↓", "nav"),
@@ -4213,7 +4226,7 @@ fn render_models(f: &mut Frame, app: &App) {
         hint_line(&[
             ("/", "search"),
             ("↑/↓", "nav"),
-            ("←/→", "adjust"),
+            ("←/→", step_label),
             ("Tab", "field"),
             ("Enter", "choose"),
             ("Esc", "close"),
@@ -4360,14 +4373,7 @@ fn render_models(f: &mut Frame, app: &App) {
             } else {
                 DIM
             };
-            let lower = format!(
-                "{} {} {}",
-                opt.id,
-                opt.name,
-                opt.category.as_deref().unwrap_or("")
-            )
-            .to_ascii_lowercase();
-            let is_effort_opt = lower.contains("effort") || lower.contains("thought_level");
+            let is_effort_opt = is_effort_extra_option(opt);
             let mut spans = vec![
                 Span::styled(marker, arrow_style),
                 Span::styled(

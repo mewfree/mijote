@@ -599,6 +599,17 @@ fn is_orchestrator_extra_option(opt: &crate::agent::acp::ExtraConfigOption) -> b
     hay.contains("planner") || hay.contains("executor") || hay.contains("orchestrator")
 }
 
+pub fn is_effort_extra_option(opt: &crate::agent::acp::ExtraConfigOption) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        opt.id,
+        opt.name,
+        opt.category.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    hay.contains("effort") || hay.contains("thought_level")
+}
+
 pub struct App {
     pub sessions: Vec<Session>,
     pub selected: usize,
@@ -3330,20 +3341,43 @@ impl App {
         }
     }
 
-    fn step_model_field(&mut self, dir: isize) {
-        let target = match &self.model_focus {
+    /// Field adjusted by `←`/`→` in the `Mode::Model` picker.
+    ///
+    /// When focus is on the model list, effort takes precedence by default over
+    /// model/orchestrator variants (falling back to variants only when no effort
+    /// slider is available).
+    pub fn active_model_step_field(&self) -> Option<ModelField> {
+        match &self.model_focus {
             ModelField::List => {
-                let rows = self.model_rows();
-                if rows
+                if self
+                    .current()
+                    .is_some_and(|s| !s.effort.available.is_empty())
+                {
+                    return Some(ModelField::Effort);
+                }
+                if let Some(opt) = self
+                    .visible_model_extra_options()
+                    .into_iter()
+                    .find(|o| !o.available.is_empty() && is_effort_extra_option(o))
+                {
+                    return Some(ModelField::ExtraConfig(opt.id));
+                }
+                if self
+                    .model_rows()
                     .get(self.model_cursor)
                     .is_some_and(|r| r.variants.len() > 1)
                 {
-                    ModelField::Variant
-                } else {
-                    return;
+                    return Some(ModelField::Variant);
                 }
+                None
             }
-            other => other.clone(),
+            other => Some(other.clone()),
+        }
+    }
+
+    fn step_model_field(&mut self, dir: isize) {
+        let Some(target) = self.active_model_step_field() else {
+            return;
         };
         match target {
             ModelField::Variant => {
@@ -3381,6 +3415,7 @@ impl App {
                     return;
                 };
                 let n = opt.available.len();
+                let is_slider = is_effort_extra_option(opt);
                 if n > 0 {
                     let cur = self
                         .model_extra_cursors
@@ -3388,7 +3423,13 @@ impl App {
                         .copied()
                         .unwrap_or(0)
                         .min(n - 1);
-                    let next = if dir >= 0 {
+                    let next = if is_slider {
+                        if dir >= 0 {
+                            (cur + 1).min(n - 1)
+                        } else {
+                            cur.saturating_sub(1)
+                        }
+                    } else if dir >= 0 {
                         (cur + 1) % n
                     } else {
                         (cur + n - 1) % n
@@ -3493,6 +3534,8 @@ impl App {
                     self.model_cursor = (self.model_cursor + n - 1) % n;
                     self.sync_model_variant_cursor();
                 }
+                KeyCode::Left => self.step_model_field(-1),
+                KeyCode::Right => self.step_model_field(1),
                 KeyCode::Backspace => {
                     self.model_search.pop();
                     self.model_cursor = 0;
@@ -5524,6 +5567,93 @@ mod tests {
         assert!(!app.model_search_active);
         assert!(app.model_search.is_empty());
         assert_eq!(app.model_rows().len(), 3);
+    }
+
+    #[test]
+    fn model_picker_left_right_defaults_to_effort_over_variant() {
+        use crate::agent::acp::{EffortInfo, EffortState, ModelInfo, ModelState};
+        let (mut app, _) = app_with_session();
+        app.sessions[0].models = ModelState {
+            current: Some("gemini-pro-orchestrator".into()),
+            available: vec![
+                ModelInfo {
+                    id: "claude-opus".into(),
+                    name: "Claude Opus".into(),
+                },
+                ModelInfo {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    name: "Orchestrator (Neon)".into(),
+                },
+                ModelInfo {
+                    id: "gemini-pro-orchestrator".into(),
+                    name: "Orchestrator (Carbon)".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        app.sessions[0].effort = EffortState {
+            current: Some("medium".into()),
+            available: vec![
+                EffortInfo {
+                    id: "low".into(),
+                    name: "Low".into(),
+                    description: None,
+                },
+                EffortInfo {
+                    id: "medium".into(),
+                    name: "Medium".into(),
+                    description: None,
+                },
+                EffortInfo {
+                    id: "high".into(),
+                    name: "High".into(),
+                    description: None,
+                },
+            ],
+            config_id: Some("thought_level".into()),
+        };
+
+        app.open_models();
+        assert_eq!(app.model_focus, ModelField::List);
+        assert_eq!(app.model_cursor, 1, "starts on grouped Orchestrator row");
+        assert_eq!(app.model_variant_cursor, 1);
+        assert_eq!(app.model_effort_cursor, Some(1));
+
+        // On Orchestrator with effort available, Left/Right adjusts Effort by default, not Variant.
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.model_effort_cursor, Some(2));
+        assert_eq!(
+            app.model_variant_cursor, 1,
+            "orchestrator variant unchanged"
+        );
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.model_effort_cursor, Some(1));
+
+        // On a plain (non-Orchestrator) model row, Left/Right and h/l also adjust Effort directly.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.model_cursor, 0);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.model_effort_cursor, Some(0));
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.model_effort_cursor, Some(1));
+
+        // In search mode, arrow Left/Right still adjust Effort while `h`/`l` type into search.
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.model_search_active);
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.model_effort_cursor, Some(2));
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.model_search, "l");
+        app.handle_key(key(KeyCode::Esc));
+
+        // When no effort options exist, Left/Right on an Orchestrator row falls back to Variant.
+        app.sessions[0].effort = EffortState::default();
+        app.open_models();
+        assert_eq!(app.model_focus, ModelField::List);
+        assert_eq!(app.model_cursor, 1);
+        assert_eq!(app.model_variant_cursor, 1);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.model_variant_cursor, 0);
     }
 
     #[test]
