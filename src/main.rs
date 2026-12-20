@@ -420,6 +420,7 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
         app.open_default_session();
     }
     app.start_status_poller();
+    app.start_quota_fetcher();
     let mut terminal = ratatui::init();
     // Without the kitty protocol Shift+Enter is indistinguishable from Enter.
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);

@@ -3,6 +3,7 @@
 
 pub mod acp;
 pub mod install;
+pub mod quota;
 
 use std::path::PathBuf;
 

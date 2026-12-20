@@ -155,3 +155,6 @@ Advertised =clientCapabilities.subagents= in =src/agent/acp.rs=, parsed =subagen
 
 ** DONE Model picker: search, Orchestrator grouping, and effort slider
 Upgraded =Mode::Model= with =/= live search filtering, grouping of =Orchestrator (<variant>)= models into a single =Orchestrator= row with =Planner=/variant selector, inline =Effort= dot-and-line slider, =Tab=/=Shift-Tab= and =←/→= field navigation (=src/app.rs=, =src/ui/mod.rs=), and generic ACP =ExtraConfigOption= parsing + =session/set_config_option= forwarding (=src/agent/acp.rs=, =src/session.rs=) so future agents advertising planner/executor/effort options work automatically.
+
+** DONE /usage command and quota status bars
+Added local =/usage [refresh]= slash command (taking precedence over agent =/usage= commands so it never pollutes transcripts or queues behind running turns), background CLI quota fetching (=src/agent/quota.rs= wrapping =agy usage --json= with 30s cache TTL and =r= manual refresh), and upgraded scrollable =Mode::Usage= modal (=src/ui/mod.rs=, =src/app.rs=) with wide bracketed color-coded progress bars for context window and per-group account quota buckets, line-range counter, and keyboard/mouse-wheel scrolling.

@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 
 use crate::agent::acp::{ElicitationRequest, ElicitationResponse, Event, FieldKind, QuestionField};
 use crate::agent::install::AgentStatus;
+use crate::agent::quota::{self, QuotaFetcher, QuotaReport};
 use crate::agent::{self, AgentSpec};
 use crate::clipboard::ClipboardImage;
 use crate::editor::Editor;
@@ -87,6 +88,20 @@ pub struct HistoryEntry {
     pub is_open: bool,
     /// Short one-line preview extracted from the transcript.
     pub preview: String,
+}
+
+/// How long a fetched account quota snapshot stays fresh before `/usage`
+/// automatically refreshes it in the background.
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Per-agent account quota cache state (populated asynchronously by
+/// `QuotaFetcher` when opening `/usage` or pressing `leader + u`).
+#[derive(Debug, Clone, Default)]
+pub struct QuotaCacheEntry {
+    pub report: Option<QuotaReport>,
+    pub fetched_at: Option<Instant>,
+    pub loading_since: Option<Instant>,
+    pub error: Option<String>,
 }
 
 /// A destructive action waiting for the user to confirm it.
@@ -385,6 +400,12 @@ pub fn session_slash_commands(session: &Session) -> Vec<SlashCommandEntry> {
             name: "sidebar".to_string(),
             description: "Toggle or configure session sidebar".to_string(),
             input_hint: Some("[show|hide|repo|all]".to_string()),
+            local: true,
+        },
+        SlashCommandEntry {
+            name: "usage".to_string(),
+            description: "Show context usage and account quota".to_string(),
+            input_hint: None,
             local: true,
         },
         SlashCommandEntry {
@@ -705,6 +726,16 @@ pub struct App {
     status_poller: Option<StatusPoller>,
     /// Next scheduled automatic git/PR status refresh.
     next_status_poll: Option<Instant>,
+    /// Vertical scroll offset inside `Mode::Usage`.
+    pub usage_scroll: Cell<u16>,
+    /// Largest useful `usage_scroll`, reported by the last render.
+    pub usage_max_scroll: Cell<u16>,
+    /// Visible line count inside `Mode::Usage`, used for page scrolling.
+    pub usage_page: Cell<u16>,
+    /// Cached per-agent account quota snapshots (`agent_id -> entry`).
+    pub quotas: HashMap<String, QuotaCacheEntry>,
+    /// Background CLI quota fetcher (started only by the live TUI).
+    quota_fetcher: Option<QuotaFetcher>,
     /// Lines scrolled up from the bottom of the transcript (0 = follow).
     pub scroll: u16,
     /// Largest useful `scroll`, reported by the last render so scrolling
@@ -829,6 +860,11 @@ impl App {
             repo_root_cache: RefCell::new(repo_root_cache),
             status_poller: None,
             next_status_poll: None,
+            usage_scroll: Cell::new(0),
+            usage_max_scroll: Cell::new(0),
+            usage_page: Cell::new(10),
+            quotas: HashMap::new(),
+            quota_fetcher: None,
             scroll: 0,
             max_scroll: Cell::new(u16::MAX),
             transcript_height: Cell::new(20),
@@ -933,6 +969,22 @@ impl App {
         }
         if self.status_poller.is_some() && self.next_status_poll.is_some_and(|due| now >= due) {
             self.request_status_poll(false);
+        }
+        if let Some(results) = self.quota_fetcher.as_ref().map(QuotaFetcher::try_recv_all) {
+            for res in results {
+                let entry = self.quotas.entry(res.agent_id).or_default();
+                entry.loading_since = None;
+                match res.outcome {
+                    Ok(report) => {
+                        entry.report = Some(report);
+                        entry.fetched_at = Some(now);
+                        entry.error = None;
+                    }
+                    Err(err) => {
+                        entry.error = Some(err);
+                    }
+                }
+            }
         }
     }
 
@@ -1533,6 +1585,19 @@ impl App {
     /// React to a mouse event on a terminal of `area`. Modals (picker,
     /// permission, confirm, help) own the screen, so the mouse is ignored then.
     pub fn handle_mouse(&mut self, ev: MouseEvent, area: Rect) {
+        if self.mode == Mode::Usage
+            && self.confirm.is_none()
+            && !self
+                .current()
+                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+        {
+            match ev.kind {
+                MouseEventKind::ScrollUp => self.usage_scroll_up(3),
+                MouseEventKind::ScrollDown => self.usage_scroll_down(3),
+                _ => {}
+            }
+            return;
+        }
         if matches!(
             self.mode,
             Mode::Picker
@@ -2978,6 +3043,7 @@ impl App {
             || self.slash_task(&text)
             || self.slash_history(&text)
             || self.slash_sidebar(&text)
+            || self.slash_usage(&text)
             || self.slash_clear(&text)
         {
             self.history_nav = None;
@@ -3982,18 +4048,124 @@ impl App {
     }
 
     fn open_usage(&mut self) {
-        if self.current().is_some() {
-            self.mode = Mode::Usage;
+        self.open_usage_with_refresh(false);
+    }
+
+    fn open_usage_with_refresh(&mut self, force: bool) {
+        let Some(agent_id) = self.current().map(|s| s.spec.id) else {
+            return;
+        };
+        self.usage_scroll.set(0);
+        self.mode = Mode::Usage;
+        self.request_quota(agent_id, force);
+    }
+
+    /// Start the background CLI quota fetcher (live TUI only).
+    pub fn start_quota_fetcher(&mut self) {
+        if self.quota_fetcher.is_none() {
+            self.quota_fetcher = Some(QuotaFetcher::spawn());
         }
     }
 
-    fn handle_usage(&mut self, key: KeyEvent) {
-        if matches!(
-            key.code,
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('u') | KeyCode::Enter
-        ) {
-            self.mode = Mode::Normal;
+    /// Cached quota state for `agent_id`, if any.
+    pub fn quota_for(&self, agent_id: &str) -> Option<&QuotaCacheEntry> {
+        self.quotas.get(agent_id)
+    }
+
+    fn request_quota(&mut self, agent_id: &str, force: bool) {
+        if !quota::supports_quota(agent_id) {
+            return;
         }
+        let Some(fetcher) = &self.quota_fetcher else {
+            return;
+        };
+        let entry = self.quotas.entry(agent_id.to_string()).or_default();
+        if entry.loading_since.is_some() {
+            return;
+        }
+        if !force
+            && entry
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < QUOTA_CACHE_TTL)
+        {
+            return;
+        }
+        entry.loading_since = Some(Instant::now());
+        entry.error = None;
+        fetcher.request(agent_id);
+    }
+
+    fn usage_scroll_up(&self, n: u16) {
+        self.usage_scroll
+            .set(self.usage_scroll.get().saturating_sub(n));
+    }
+
+    fn usage_scroll_down(&self, n: u16) {
+        let next = self
+            .usage_scroll
+            .get()
+            .saturating_add(n)
+            .min(self.usage_max_scroll.get());
+        self.usage_scroll.set(next);
+    }
+
+    fn handle_usage(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('q') if !ctrl => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('u') if !ctrl => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('u') if ctrl => {
+                let step = (self.usage_page.get() / 2).max(1);
+                self.usage_scroll_up(step);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => self.usage_scroll_down(1),
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => self.usage_scroll_up(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.usage_scroll_down(self.usage_page.get().max(1));
+            }
+            KeyCode::PageUp => {
+                self.usage_scroll_up(self.usage_page.get().max(1));
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.usage_scroll.set(0);
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.usage_scroll.set(self.usage_max_scroll.get());
+            }
+            KeyCode::Char('r') if !ctrl => {
+                if let Some(agent_id) = self.current().map(|s| s.spec.id) {
+                    if quota::supports_quota(agent_id) {
+                        self.request_quota(agent_id, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handle `/usage [refresh]` locally: opens the usage & quota modal without
+    /// sending a turn to the agent.
+    fn slash_usage(&mut self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("/usage") else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" => self.open_usage(),
+            "refresh" | "sync" => self.open_usage_with_refresh(true),
+            _ => self.set_message("usage: /usage [refresh]"),
+        }
+        true
     }
 
     fn open_rename(&mut self, target: usize, return_mode: Mode) {
@@ -7024,16 +7196,21 @@ mod tests {
                 .iter()
                 .map(|m| m.command.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["model", "effort", "mode", "task", "history", "sidebar", "clear",]
+            vec!["model", "effort", "mode", "task", "history", "sidebar", "usage", "clear",]
         );
 
-        // Live `available_commands_update` refreshes the open popup and deduplicates `/model` and `/clear`.
+        // Live `available_commands_update` refreshes the open popup and deduplicates `/model`, `/usage`, and `/clear`.
         app.handle_msg(Msg {
             session: 0,
             body: UiMsg::Event(Event::AvailableCommands(vec![
                 AvailableCommand {
                     name: "model".into(),
                     description: "Agent model".into(),
+                    input_hint: None,
+                },
+                AvailableCommand {
+                    name: "usage".into(),
+                    description: "Agent usage".into(),
                     input_hint: None,
                 },
                 AvailableCommand {
@@ -7067,6 +7244,7 @@ mod tests {
                 ("task", true),
                 ("history", true),
                 ("sidebar", true),
+                ("usage", true),
                 ("clear", true),
                 ("review", false),
                 ("web", false),
@@ -7439,6 +7617,71 @@ mod tests {
         app.mode = Mode::Usage;
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn slash_usage_opens_modal_locally_and_usage_modal_scrolls() {
+        let (mut app, _) = app_with_session();
+        app.sessions[0].status = Status::Running;
+        app.mode = Mode::Insert;
+
+        // `/usage` opens Mode::Usage locally even while a turn is running (never queued).
+        type_keys(&mut app, "/usage");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Usage);
+        assert!(app.sessions[0].queue.is_empty());
+        assert!(app.input.is_empty());
+
+        // Scroll controls clamp to `usage_max_scroll` and respect `usage_page`.
+        app.usage_max_scroll.set(14);
+        app.usage_page.set(6);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.usage_scroll.get(), 1);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.usage_scroll.get(), 2);
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.usage_scroll.get(), 8);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.usage_scroll.get(), 14);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.usage_scroll.get(), 14);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.usage_scroll.get(), 11);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.usage_scroll.get(), 10);
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.usage_scroll.get(), 4);
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.usage_scroll.get(), 0);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.usage_scroll.get(), 14);
+
+        // Mouse wheel scrolls inside Usage modal.
+        let area = Rect::new(0, 0, 80, 24);
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 40,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp), area);
+        assert_eq!(app.usage_scroll.get(), 11);
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown), area);
+        assert_eq!(app.usage_scroll.get(), 14);
+
+        // Extra invalid arg shows usage hint without changing mode.
+        app.mode = Mode::Insert;
+        type_keys(&mut app, "/usage bogus");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.message(), Some("usage: /usage [refresh]"));
+
+        // `/usage refresh` opens Usage modal and resets scroll to top.
+        app.usage_scroll.set(9);
+        type_keys(&mut app, "/usage refresh");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Usage);
+        assert_eq!(app.usage_scroll.get(), 0);
     }
 
     #[test]

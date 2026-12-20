@@ -408,6 +408,22 @@ fn spinner(s: &Session) -> &'static str {
     SPINNER[(ms / 100) as usize % SPINNER.len()]
 }
 
+fn spinner_since(started: std::time::Instant) -> &'static str {
+    let ms = started.elapsed().as_millis();
+    SPINNER[(ms / 100) as usize % SPINNER.len()]
+}
+
+fn format_elapsed_age(since: std::time::Instant) -> String {
+    let secs = since.elapsed().as_secs();
+    if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else {
+        format!("{}m ago", secs / 60)
+    }
+}
+
 fn elapsed(s: &Session) -> String {
     let secs = s.turn_started.map_or(0, |t| t.elapsed().as_secs());
     if secs < 60 {
@@ -673,6 +689,16 @@ fn context_color(pct: f64) -> Color {
     }
 }
 
+fn quota_color(remaining_pct: f64) -> Color {
+    if remaining_pct <= 15.0 {
+        ERR
+    } else if remaining_pct <= 35.0 {
+        WARN
+    } else {
+        OK
+    }
+}
+
 fn context_bar_spans(pct: f64, width: usize) -> Vec<Span<'static>> {
     let clamped = pct.clamp(0.0, 100.0);
     let filled = ((clamped / 100.0) * width as f64).round() as usize;
@@ -686,6 +712,23 @@ fn context_bar_spans(pct: f64, width: usize) -> Vec<Span<'static>> {
     if empty > 0 {
         spans.push(Span::styled("░".repeat(empty), DIM));
     }
+    spans
+}
+
+fn bracketed_bar_spans(pct: f64, width: usize, color: Color) -> Vec<Span<'static>> {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * width as f64).round() as usize;
+    let filled = filled.min(width);
+    let empty = width - filled;
+    let mut spans = Vec::with_capacity(4);
+    spans.push(Span::styled("[", DIM));
+    if filled > 0 {
+        spans.push(Span::styled("█".repeat(filled), Style::new().fg(color)));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("░".repeat(empty), DIM));
+    }
+    spans.push(Span::styled("]", DIM));
     spans
 }
 
@@ -4586,7 +4629,7 @@ fn render_help(f: &mut Frame) {
         pair("j / k", "next / prev", "T", "task (/task)"),
         pair("d", "close session", "r", "rename session"),
         pair("M", "model (/model)", "e", "effort (/effort)"),
-        pair("o", "mode (/mode)", "u", "usage & context"),
+        pair("o", "mode (/mode)", "u", "usage (/usage)"),
         pair("b / B", "sidebar hide/focus", "t", "thoughts & tools"),
         pair("x", "clear queue", "v / /", "image / search"),
         pair("m", "mouse toggle", "g/G ? q", "scroll / help / quit"),
@@ -4607,6 +4650,15 @@ fn render_help(f: &mut Frame) {
 
 fn render_usage(f: &mut Frame, app: &App) {
     let Some(s) = app.current() else { return };
+    let quota_supported = crate::agent::quota::supports_quota(s.spec.id);
+    let frame = f.area();
+    let target_w = if quota_supported { 76 } else { 66 };
+    let modal_w = target_w
+        .min(frame.width.saturating_sub(2))
+        .max(frame.width.min(36));
+    let inner_w = modal_w.saturating_sub(6) as usize;
+    let bar_w = inner_w.saturating_sub(12).clamp(10, 48);
+
     let heading = |title: &'static str| {
         Line::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
     };
@@ -4632,13 +4684,8 @@ fn render_usage(f: &mut Frame, app: &App) {
     }
     let mut lines: Vec<Line<'static>> = vec![Line::from(header), Line::from("")];
 
-    if !s.usage.has_data() {
-        lines.push(Line::styled("No context or token usage reported yet.", DIM));
-        lines.push(Line::styled(
-            "Updates appear once the agent reports ACP usage_update or turn usage.",
-            DIM,
-        ));
-    } else {
+    let has_session_usage = s.usage.has_data();
+    if has_session_usage {
         if let (Some(used), Some(size)) = (
             s.usage.context_used,
             s.usage.context_size.filter(|&sz| sz > 0),
@@ -4647,9 +4694,9 @@ fn render_usage(f: &mut Frame, app: &App) {
             let color = context_color(pct);
             lines.push(heading("context window"));
             let mut bar = vec![Span::raw("  ")];
-            bar.extend(context_bar_spans(pct, 28));
+            bar.extend(bracketed_bar_spans(pct, bar_w, color));
             bar.push(Span::styled(
-                format!("  {pct:.1}%"),
+                format!(" {pct:5.1}%"),
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
             ));
             lines.push(Line::from(bar));
@@ -4766,18 +4813,200 @@ fn render_usage(f: &mut Frame, app: &App) {
                 lines.push(kv("thought", format_tokens_exact(th), DIM));
             }
         }
+    } else if !quota_supported {
+        lines.push(Line::styled("No context or token usage reported yet.", DIM));
+        lines.push(Line::styled(
+            "Updates appear once the agent reports ACP usage_update or turn usage.",
+            DIM,
+        ));
     }
 
-    let area = centered(f.area(), 62, lines.len() as u16 + 4);
+    if quota_supported {
+        if has_session_usage {
+            lines.push(Line::from(""));
+        }
+        let entry = app.quota_for(s.spec.id);
+        let mut q_head = vec![Span::styled(
+            "account quota",
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )];
+        if let Some(e) = entry {
+            if let Some(started) = e.loading_since {
+                if e.report.is_some() {
+                    q_head.push(Span::styled(
+                        format!("  {} refreshing…", spinner_since(started)),
+                        Style::new().fg(ACCENT),
+                    ));
+                }
+            } else if let Some(at) = e.fetched_at {
+                q_head.push(Span::styled(
+                    format!("  · updated {}", format_elapsed_age(at)),
+                    DIM,
+                ));
+            }
+        }
+        lines.push(Line::from(q_head));
+
+        let wrap_w = inner_w.saturating_sub(2).max(16);
+        match entry {
+            Some(e) if e.report.is_some() => {
+                if let Some(err) = &e.error {
+                    for seg in wrap(&format!("Refresh failed: {err}"), wrap_w) {
+                        lines.push(Line::styled(format!("  {seg}"), Style::new().fg(WARN)));
+                    }
+                }
+                if let Some(report) = &e.report {
+                    if let Some(acct) = &report.account {
+                        lines.push(Line::from(vec![
+                            Span::styled("  Account: ", DIM),
+                            Span::styled(acct.clone(), BOLD),
+                        ]));
+                    }
+                    if report.groups.is_empty() {
+                        lines.push(Line::styled("  No quota groups reported.", DIM));
+                    }
+                    for group in &report.groups {
+                        lines.push(Line::from(""));
+                        lines.push(Line::styled(group.name.to_ascii_uppercase(), BOLD));
+                        if let Some(desc) = &group.description {
+                            for seg in wrap(desc, wrap_w) {
+                                lines.push(Line::styled(
+                                    format!("  {seg}"),
+                                    Style::new().fg(ACCENT),
+                                ));
+                            }
+                        }
+                        for bucket in &group.buckets {
+                            let pct = (bucket.remaining_fraction * 100.0).clamp(0.0, 100.0);
+                            let color = quota_color(pct);
+                            lines.push(Line::from(""));
+                            lines.push(Line::styled(format!("  {}", bucket.name), BOLD));
+                            let mut bar = vec![Span::raw("  ")];
+                            bar.extend(bracketed_bar_spans(pct, bar_w, color));
+                            bar.push(Span::styled(
+                                format!(" {pct:6.2}%"),
+                                Style::new().fg(color).add_modifier(Modifier::BOLD),
+                            ));
+                            lines.push(Line::from(bar));
+                            let detail = if let Some(desc) = &bucket.description {
+                                desc.clone()
+                            } else if bucket.remaining_fraction <= 0.0 {
+                                match &bucket.reset_time {
+                                    Some(rt) => format!("Quota exhausted · resets {rt}"),
+                                    None => "Quota exhausted".to_string(),
+                                }
+                            } else {
+                                match &bucket.reset_time {
+                                    Some(rt) if pct < 99.99 => {
+                                        format!("Quota available · resets {rt}")
+                                    }
+                                    _ => "Quota available".to_string(),
+                                }
+                            };
+                            for seg in wrap(&detail, wrap_w) {
+                                lines
+                                    .push(Line::styled(format!("  {seg}"), Style::new().fg(color)));
+                            }
+                        }
+                    }
+                    if let Some(note) = &report.description {
+                        lines.push(Line::from(""));
+                        for seg in wrap(note, inner_w.max(16)) {
+                            lines.push(Line::styled(seg, DIM));
+                        }
+                    }
+                }
+            }
+            Some(e) if e.loading_since.is_some() => {
+                if let Some(started) = e.loading_since {
+                    lines.push(Line::styled(
+                        format!("  {} Fetching account quota…", spinner_since(started)),
+                        Style::new().fg(ACCENT),
+                    ));
+                }
+            }
+            Some(e) if e.error.is_some() => {
+                if let Some(err) = &e.error {
+                    for seg in wrap(&format!("Failed to load quota: {err}"), wrap_w) {
+                        lines.push(Line::styled(format!("  {seg}"), Style::new().fg(ERR)));
+                    }
+                    lines.push(Line::styled("  Press r to retry.", DIM));
+                }
+            }
+            _ => {
+                lines.push(Line::styled("  Press r to fetch account quota.", DIM));
+            }
+        }
+
+        if !has_session_usage {
+            lines.push(Line::from(""));
+            lines.push(Line::styled("No context or token usage reported yet.", DIM));
+        }
+    }
+
+    let total = lines.len();
+    let max_h = frame.height.saturating_sub(2).max(frame.height.min(10));
+    let natural_h = (total as u16).saturating_add(4);
+    let needs_scroll = natural_h > max_h;
+    let modal_h = if needs_scroll { max_h } else { natural_h };
+
+    let title = if quota_supported {
+        "usage & quota"
+    } else {
+        "usage & context"
+    };
+    let hint = match (needs_scroll, quota_supported) {
+        (true, true) => hint_line(&[
+            ("↑/↓", "scroll"),
+            ("PgUp/Dn", "page"),
+            ("g/G", "top/end"),
+            ("r", "refresh"),
+            ("Esc/q", "close"),
+        ]),
+        (false, true) => hint_line(&[("r", "refresh"), ("Esc/q/u", "close")]),
+        (true, false) => hint_line(&[("↑/↓", "scroll"), ("PgUp/Dn", "page"), ("Esc/q/u", "close")]),
+        (false, false) => hint_line(&[("Esc/q/u", "close")]),
+    };
+
+    let area = centered(frame, modal_w, modal_h);
+    let block = modal(title, ACCENT, hint);
+    let inner = block.inner(area);
     f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(lines).block(modal(
-            "usage & context",
-            ACCENT,
-            hint_line(&[("Esc/q/u", "close")]),
-        )),
-        area,
-    );
+    f.render_widget(block, area);
+
+    if needs_scroll && inner.height >= 2 {
+        let view_h = inner.height.saturating_sub(1) as usize;
+        let max_scroll = total.saturating_sub(view_h).min(u16::MAX as usize) as u16;
+        let offset = app.usage_scroll.get().min(max_scroll);
+        app.usage_scroll.set(offset);
+        app.usage_max_scroll.set(max_scroll);
+        app.usage_page.set((view_h as u16).max(1));
+
+        let start = offset as usize;
+        let end = (start + view_h).min(total);
+        let body = Rect {
+            height: view_h as u16,
+            ..inner
+        };
+        let footer = Rect {
+            y: inner.y + view_h as u16,
+            height: 1,
+            ..inner
+        };
+        f.render_widget(Paragraph::new(lines[start..end].to_vec()), body);
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("({}–{} of {} lines)", start + 1, end, total),
+                DIM,
+            )),
+            footer,
+        );
+    } else {
+        app.usage_scroll.set(0);
+        app.usage_max_scroll.set(0);
+        app.usage_page.set(inner.height.max(1));
+        f.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 fn render_slash_popup(f: &mut Frame, popup: &SlashPopup, input: Rect) {
@@ -7185,7 +7414,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let screen = dump(&term);
-        assert!(screen.contains("/ commands (9)"), "{screen}");
+        assert!(screen.contains("/ commands (10)"), "{screen}");
         assert!(screen.contains("/model"), "{screen}");
         assert!(screen.contains("local"), "{screen}");
         assert!(screen.contains("/effort"), "{screen}");
@@ -7193,6 +7422,7 @@ mod tests {
         assert!(screen.contains("/task"), "{screen}");
         assert!(screen.contains("/history"), "{screen}");
         assert!(screen.contains("/sidebar"), "{screen}");
+        assert!(screen.contains("/usage"), "{screen}");
         assert!(screen.contains("/clear"), "{screen}");
         assert!(screen.contains("/compact"), "{screen}");
         assert!(screen.contains("Compact conversation history"), "{screen}");
@@ -7533,6 +7763,169 @@ mod tests {
             cold_modal.contains("cold (invalidated by model switch)"),
             "{cold_modal}"
         );
+    }
+
+    #[test]
+    fn render_usage_shows_quota_status_bars_states_and_scrolling() {
+        use crate::agent::quota::{QuotaBucket, QuotaGroup, QuotaReport};
+        use crate::app::QuotaCacheEntry;
+        use std::time::Instant;
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            PathBuf::from("/work"),
+            PathBuf::from("/wt"),
+            crate::store::Store::new(tempfile::tempdir().unwrap().keep()),
+            tx,
+        );
+        let (mut s, _) = Session::detached(0, find("antigravity").unwrap());
+        s.status = Status::Idle;
+        app.sessions.push(s);
+        app.mode = Mode::Usage;
+
+        // Loading state shows spinner text.
+        app.quotas.insert(
+            "antigravity".into(),
+            QuotaCacheEntry {
+                loading_since: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let loading = dump(&term);
+        assert!(loading.contains("usage & quota"), "{loading}");
+        assert!(loading.contains("Fetching account quota…"), "{loading}");
+
+        // Error state surfaces the failure and retry hint.
+        app.quotas.insert(
+            "antigravity".into(),
+            QuotaCacheEntry {
+                error: Some("not signed in".into()),
+                ..Default::default()
+            },
+        );
+        term.draw(|f| render(f, &app)).unwrap();
+        let failed = dump(&term);
+        assert!(failed.contains("not signed in"), "{failed}");
+        assert!(failed.contains("Press r to retry."), "{failed}");
+
+        // Populated quota report renders model groups, bracketed bars, colors, and scroll indicator.
+        app.quotas.insert(
+            "antigravity".into(),
+            QuotaCacheEntry {
+                report: Some(QuotaReport {
+                    account: Some("dev@example.com".into()),
+                    description: Some("Models share weekly and 5-hour limits.".into()),
+                    groups: vec![
+                        QuotaGroup {
+                            name: "Gemini Models".into(),
+                            description: Some(
+                                "Models within this group: Gemini Flash, Gemini Pro".into(),
+                            ),
+                            buckets: vec![
+                                QuotaBucket {
+                                    id: "gemini-weekly".into(),
+                                    name: "Weekly Limit Remaining".into(),
+                                    description: Some("Refreshes in 6 days, 7 hours.".into()),
+                                    window: Some("weekly".into()),
+                                    remaining_fraction: 0.9654,
+                                    reset_time: None,
+                                },
+                                QuotaBucket {
+                                    id: "gemini-5h".into(),
+                                    name: "Five Hour Limit Remaining".into(),
+                                    description: None,
+                                    window: Some("5h".into()),
+                                    remaining_fraction: 0.25,
+                                    reset_time: Some("2026-12-20T21:30:44Z".into()),
+                                },
+                            ],
+                        },
+                        QuotaGroup {
+                            name: "Claude and GPT models".into(),
+                            description: Some(
+                                "Models within this group: Claude Opus, Claude Sonnet".into(),
+                            ),
+                            buckets: vec![
+                                QuotaBucket {
+                                    id: "3p-weekly".into(),
+                                    name: "Weekly Limit Remaining".into(),
+                                    description: None,
+                                    window: Some("weekly".into()),
+                                    remaining_fraction: 1.0,
+                                    reset_time: None,
+                                },
+                                QuotaBucket {
+                                    id: "3p-5h".into(),
+                                    name: "Five Hour Limit Remaining".into(),
+                                    description: None,
+                                    window: Some("5h".into()),
+                                    remaining_fraction: 0.0,
+                                    reset_time: None,
+                                },
+                            ],
+                        },
+                    ],
+                }),
+                fetched_at: Some(Instant::now()),
+                loading_since: None,
+                error: None,
+            },
+        );
+
+        // Tall terminal displays full quota groups without scrolling.
+        let mut tall = Terminal::new(TestBackend::new(90, 44)).unwrap();
+        tall.draw(|f| render(f, &app)).unwrap();
+        let full = dump(&tall);
+        assert!(full.contains("GEMINI MODELS"), "{full}");
+        assert!(
+            full.contains("Models within this group: Gemini Flash, Gemini Pro"),
+            "{full}"
+        );
+        assert!(full.contains("Weekly Limit Remaining"), "{full}");
+        assert!(full.contains("96.54%"), "{full}");
+        assert!(full.contains("Refreshes in 6 days, 7 hours."), "{full}");
+        assert!(full.contains("25.00%"), "{full}");
+        assert!(full.contains("CLAUDE AND GPT MODELS"), "{full}");
+        assert!(full.contains("100.00%"), "{full}");
+        assert!(full.contains("Quota available"), "{full}");
+        assert!(full.contains("0.00%"), "{full}");
+        assert!(full.contains("Quota exhausted"), "{full}");
+        assert!(full.contains("[█"), "{full}");
+        assert_eq!(app.usage_max_scroll.get(), 0);
+
+        // Verify color thresholds: green bar for 96.54%/100%, yellow bar for 25%.
+        let buf = tall.backend().buffer();
+        let mut has_ok_bar = false;
+        let mut has_warn_bar = false;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                if c.symbol() == "█" {
+                    if c.fg == OK {
+                        has_ok_bar = true;
+                    } else if c.fg == WARN {
+                        has_warn_bar = true;
+                    }
+                }
+            }
+        }
+        assert!(has_ok_bar, "expected green filled quota bar");
+        assert!(has_warn_bar, "expected yellow filled quota bar at 25%");
+
+        // Short terminal activates scrolling with `(1–N of M lines)` indicator.
+        term.draw(|f| render(f, &app)).unwrap();
+        let paged = dump(&term);
+        assert!(paged.contains("(1–"), "{paged}");
+        assert!(paged.contains("lines)"), "{paged}");
+        assert!(app.usage_max_scroll.get() > 0);
+
+        // Scrolling to bottom reveals the second group and exhausted bucket.
+        app.usage_scroll.set(app.usage_max_scroll.get());
+        term.draw(|f| render(f, &app)).unwrap();
+        let scrolled = dump(&term);
+        assert!(scrolled.contains("Quota exhausted"), "{scrolled}");
     }
 
     #[test]
