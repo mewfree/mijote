@@ -543,6 +543,62 @@ struct HistoryNav {
     draft: HistoryDraft,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelVariant {
+    pub id: String,
+    pub name: String,
+    pub short_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRow {
+    pub label: String,
+    pub is_orchestrator: bool,
+    pub variants: Vec<ModelVariant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelField {
+    List,
+    Variant,
+    Effort,
+    ExtraConfig(String),
+}
+
+/// Extract `<variant>` from names like `"Orchestrator (Neon)"`.
+fn parse_orchestrator_variant(name: &str) -> Option<&str> {
+    let trimmed = name.trim();
+    let rest = trimmed
+        .get(..12)
+        .filter(|p| p.eq_ignore_ascii_case("orchestrator"))
+        .and_then(|_| trimmed.get(12..))?
+        .trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn is_orchestrator_model_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("orchestrator"))
+        && trimmed
+            .as_bytes()
+            .get(12)
+            .is_none_or(|b| matches!(b, b' ' | b'(' | b'-' | b'_'))
+}
+
+fn is_orchestrator_extra_option(opt: &crate::agent::acp::ExtraConfigOption) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        opt.id,
+        opt.name,
+        opt.category.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    hay.contains("planner") || hay.contains("executor") || hay.contains("orchestrator")
+}
+
 pub struct App {
     pub sessions: Vec<Session>,
     pub selected: usize,
@@ -579,6 +635,12 @@ pub struct App {
     /// directly in the current directory/branch (`N`).
     pub picker_isolated: bool,
     pub model_cursor: usize,
+    pub model_search: String,
+    pub model_search_active: bool,
+    pub model_focus: ModelField,
+    pub model_variant_cursor: usize,
+    pub model_effort_cursor: Option<usize>,
+    pub model_extra_cursors: HashMap<String, usize>,
     pub effort_cursor: usize,
     pub session_mode_cursor: usize,
     pub switcher_cursor: usize,
@@ -723,6 +785,12 @@ impl App {
             picker_cursor: 0,
             picker_isolated: true,
             model_cursor: 0,
+            model_search: String::new(),
+            model_search_active: false,
+            model_focus: ModelField::List,
+            model_variant_cursor: 0,
+            model_effort_cursor: None,
+            model_extra_cursors: HashMap::new(),
             effort_cursor: 0,
             session_mode_cursor: 0,
             switcher_cursor: 0,
@@ -3135,6 +3203,203 @@ impl App {
         true
     }
 
+    /// Build grouped, search-filtered rows for the `Mode::Model` picker.
+    pub fn model_rows(&self) -> Vec<ModelRow> {
+        let Some(s) = self.current() else {
+            return Vec::new();
+        };
+        let mut raw: Vec<ModelRow> = Vec::new();
+        let mut orch_variants: Vec<ModelVariant> = Vec::new();
+        let mut orch_slot: Option<usize> = None;
+
+        for m in &s.models.available {
+            if let Some(short) = parse_orchestrator_variant(&m.name) {
+                if orch_slot.is_none() {
+                    orch_slot = Some(raw.len());
+                }
+                orch_variants.push(ModelVariant {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    short_label: short.to_string(),
+                });
+            } else {
+                raw.push(ModelRow {
+                    label: m.name.clone(),
+                    is_orchestrator: is_orchestrator_model_name(&m.name),
+                    variants: vec![ModelVariant {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        short_label: m.name.clone(),
+                    }],
+                });
+            }
+        }
+
+        if let Some(slot) = orch_slot {
+            let label = if orch_variants.len() > 1 {
+                "Orchestrator".to_string()
+            } else {
+                orch_variants[0].name.clone()
+            };
+            raw.insert(
+                slot,
+                ModelRow {
+                    label,
+                    is_orchestrator: true,
+                    variants: orch_variants,
+                },
+            );
+        }
+
+        let query = self.model_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return raw;
+        }
+        raw.into_iter()
+            .filter(|row| {
+                row.label.to_ascii_lowercase().contains(&query)
+                    || row.variants.iter().any(|v| {
+                        v.id.to_ascii_lowercase().contains(&query)
+                            || v.name.to_ascii_lowercase().contains(&query)
+                            || v.short_label.to_ascii_lowercase().contains(&query)
+                    })
+            })
+            .collect()
+    }
+
+    /// Extra ACP `configOptions` relevant to the currently highlighted model row.
+    pub fn visible_model_extra_options(&self) -> Vec<crate::agent::acp::ExtraConfigOption> {
+        let Some(s) = self.current() else {
+            return Vec::new();
+        };
+        let rows = self.model_rows();
+        let row_is_orch = rows
+            .get(self.model_cursor)
+            .is_some_and(|r| r.is_orchestrator);
+        s.extra_config
+            .iter()
+            .filter(|opt| row_is_orch || !is_orchestrator_extra_option(opt))
+            .cloned()
+            .collect()
+    }
+
+    /// Focusable fields in the `Mode::Model` picker for the active row.
+    pub fn model_fields(&self) -> Vec<ModelField> {
+        let Some(s) = self.current() else {
+            return vec![ModelField::List];
+        };
+        let rows = self.model_rows();
+        let mut fields = vec![ModelField::List];
+        if let Some(row) = rows.get(self.model_cursor) {
+            if row.variants.len() > 1 {
+                fields.push(ModelField::Variant);
+            }
+        }
+        for opt in self.visible_model_extra_options() {
+            if !opt.available.is_empty() {
+                fields.push(ModelField::ExtraConfig(opt.id));
+            }
+        }
+        if !s.effort.available.is_empty() {
+            fields.push(ModelField::Effort);
+        }
+        fields
+    }
+
+    fn sync_model_variant_cursor(&mut self) {
+        let rows = self.model_rows();
+        if rows.is_empty() {
+            self.model_cursor = 0;
+            self.model_variant_cursor = 0;
+            self.model_focus = ModelField::List;
+            return;
+        }
+        if self.model_cursor >= rows.len() {
+            self.model_cursor = rows.len() - 1;
+        }
+        let current_model = self.current().and_then(|s| s.model().map(str::to_string));
+        let row = &rows[self.model_cursor];
+        self.model_variant_cursor = current_model
+            .as_deref()
+            .and_then(|cur| row.variants.iter().position(|v| v.id == cur))
+            .unwrap_or(0)
+            .min(row.variants.len().saturating_sub(1));
+        let fields = self.model_fields();
+        if !fields.contains(&self.model_focus) {
+            self.model_focus = ModelField::List;
+        }
+    }
+
+    fn step_model_field(&mut self, dir: isize) {
+        let target = match &self.model_focus {
+            ModelField::List => {
+                let rows = self.model_rows();
+                if rows
+                    .get(self.model_cursor)
+                    .is_some_and(|r| r.variants.len() > 1)
+                {
+                    ModelField::Variant
+                } else {
+                    return;
+                }
+            }
+            other => other.clone(),
+        };
+        match target {
+            ModelField::Variant => {
+                let rows = self.model_rows();
+                let Some(row) = rows.get(self.model_cursor) else {
+                    return;
+                };
+                let n = row.variants.len();
+                if n > 1 {
+                    let cur = self.model_variant_cursor.min(n - 1);
+                    self.model_variant_cursor = if dir >= 0 {
+                        (cur + 1) % n
+                    } else {
+                        (cur + n - 1) % n
+                    };
+                }
+            }
+            ModelField::Effort => {
+                let n = self.current().map_or(0, |s| s.effort.available.len());
+                if n > 0 {
+                    let cur = self.model_effort_cursor.unwrap_or(0).min(n - 1);
+                    let next = if dir >= 0 {
+                        (cur + 1).min(n - 1)
+                    } else {
+                        cur.saturating_sub(1)
+                    };
+                    self.model_effort_cursor = Some(next);
+                }
+            }
+            ModelField::ExtraConfig(id) => {
+                let Some(opt) = self
+                    .current()
+                    .and_then(|s| s.extra_config.iter().find(|o| o.id == id))
+                else {
+                    return;
+                };
+                let n = opt.available.len();
+                if n > 0 {
+                    let cur = self
+                        .model_extra_cursors
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(n - 1);
+                    let next = if dir >= 0 {
+                        (cur + 1) % n
+                    } else {
+                        (cur + n - 1) % n
+                    };
+                    self.model_extra_cursors.insert(id, next);
+                }
+            }
+            ModelField::List => {}
+        }
+    }
+
     fn open_models(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.models.available.is_empty() {
@@ -3149,24 +3414,137 @@ impl App {
         } else if !s.can_prompt() {
             self.set_message("change the model between turns");
         } else {
-            self.model_cursor = s
-                .model()
-                .and_then(|cur| s.models.available.iter().position(|m| m.id == cur))
-                .unwrap_or(0);
+            let current_model = s.model().map(str::to_string);
+            let effort_cursor = s
+                .effort()
+                .and_then(|cur| s.effort.available.iter().position(|e| e.id == cur))
+                .or_else(|| (!s.effort.available.is_empty()).then_some(0));
+            let mut extra_cursors = HashMap::new();
+            for opt in &s.extra_config {
+                let idx = opt
+                    .current
+                    .as_deref()
+                    .and_then(|cur| opt.available.iter().position(|a| a.id == cur))
+                    .unwrap_or(0);
+                extra_cursors.insert(opt.id.clone(), idx);
+            }
+            self.model_search.clear();
+            self.model_search_active = false;
+            self.model_focus = ModelField::List;
+            self.model_effort_cursor = effort_cursor;
+            self.model_extra_cursors = extra_cursors;
+            let rows = self.model_rows();
+            let mut cursor = 0;
+            let mut var_cursor = 0;
+            if let Some(cur) = current_model.as_deref() {
+                for (ri, row) in rows.iter().enumerate() {
+                    if let Some(vi) = row.variants.iter().position(|v| v.id == cur) {
+                        cursor = ri;
+                        var_cursor = vi;
+                        break;
+                    }
+                }
+            }
+            self.model_cursor = cursor;
+            self.model_variant_cursor = var_cursor;
             self.mode = Mode::Model;
         }
     }
 
     fn handle_model(&mut self, key: KeyEvent) {
-        let n = self.current().map_or(0, |s| s.models.available.len());
+        if self.model_search_active {
+            let n = self.model_rows().len();
+            match key.code {
+                KeyCode::Esc => {
+                    if !self.model_search.is_empty() {
+                        self.model_search.clear();
+                        self.sync_model_variant_cursor();
+                    }
+                    self.model_search_active = false;
+                }
+                KeyCode::Enter => self.choose_model(self.model_cursor),
+                KeyCode::Tab => {
+                    self.model_search_active = false;
+                    let fields = self.model_fields();
+                    if fields.len() > 1 {
+                        let i = fields
+                            .iter()
+                            .position(|f| f == &self.model_focus)
+                            .unwrap_or(0);
+                        self.model_focus = fields[(i + 1) % fields.len()].clone();
+                    }
+                }
+                KeyCode::BackTab => {
+                    self.model_search_active = false;
+                    let fields = self.model_fields();
+                    if fields.len() > 1 {
+                        let i = fields
+                            .iter()
+                            .position(|f| f == &self.model_focus)
+                            .unwrap_or(0);
+                        self.model_focus = fields[(i + fields.len() - 1) % fields.len()].clone();
+                    }
+                }
+                KeyCode::Down if n > 0 => {
+                    self.model_cursor = (self.model_cursor + 1) % n;
+                    self.sync_model_variant_cursor();
+                }
+                KeyCode::Up if n > 0 => {
+                    self.model_cursor = (self.model_cursor + n - 1) % n;
+                    self.sync_model_variant_cursor();
+                }
+                KeyCode::Backspace => {
+                    self.model_search.pop();
+                    self.model_cursor = 0;
+                    self.sync_model_variant_cursor();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.model_search.push(c);
+                    self.model_cursor = 0;
+                    self.sync_model_variant_cursor();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let n = self.model_rows().len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char('/') => {
+                self.model_search_active = true;
+                self.model_focus = ModelField::List;
+            }
+            KeyCode::Tab => {
+                let fields = self.model_fields();
+                if fields.len() > 1 {
+                    let i = fields
+                        .iter()
+                        .position(|f| f == &self.model_focus)
+                        .unwrap_or(0);
+                    self.model_focus = fields[(i + 1) % fields.len()].clone();
+                }
+            }
+            KeyCode::BackTab => {
+                let fields = self.model_fields();
+                if fields.len() > 1 {
+                    let i = fields
+                        .iter()
+                        .position(|f| f == &self.model_focus)
+                        .unwrap_or(0);
+                    self.model_focus = fields[(i + fields.len() - 1) % fields.len()].clone();
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.model_cursor = (self.model_cursor + 1) % n
+                self.model_cursor = (self.model_cursor + 1) % n;
+                self.sync_model_variant_cursor();
             }
             KeyCode::Char('k') | KeyCode::Up if n > 0 => {
-                self.model_cursor = (self.model_cursor + n - 1) % n
+                self.model_cursor = (self.model_cursor + n - 1) % n;
+                self.sync_model_variant_cursor();
             }
+            KeyCode::Left | KeyCode::Char('h') => self.step_model_field(-1),
+            KeyCode::Right | KeyCode::Char('l') => self.step_model_field(1),
             KeyCode::Enter => self.choose_model(self.model_cursor),
             KeyCode::Char(c) => {
                 if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
@@ -3178,11 +3556,51 @@ impl App {
     }
 
     fn choose_model(&mut self, i: usize) {
+        let rows = self.model_rows();
+        let Some(row) = rows.get(i) else {
+            return;
+        };
+        let vi = if i == self.model_cursor {
+            self.model_variant_cursor
+                .min(row.variants.len().saturating_sub(1))
+        } else {
+            0
+        };
+        let chosen_model_id = row.variants.get(vi).map(|v| v.id.clone());
+        let effort_idx = self.model_effort_cursor;
+        let extra_choices: Vec<(String, usize)> = self
+            .model_extra_cursors
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
         if let Some(s) = self.current_mut() {
-            if let Some(id) = s.models.available.get(i).map(|m| m.id.clone()) {
-                s.set_model(id);
-                self.mode = Mode::Normal;
+            if let Some(id) = chosen_model_id {
+                if s.model() != Some(id.as_str()) {
+                    s.set_model(id);
+                }
             }
+            if let Some(ei) = effort_idx {
+                if let Some(eff_id) = s.effort.available.get(ei).map(|e| e.id.clone()) {
+                    if s.effort() != Some(eff_id.as_str()) {
+                        s.set_effort(eff_id);
+                    }
+                }
+            }
+            for (cfg_id, ci) in extra_choices {
+                let change = s
+                    .extra_config
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .and_then(|o| {
+                        let val = o.available.get(ci)?.id.clone();
+                        (o.current.as_deref() != Some(val.as_str())).then_some(val)
+                    });
+                if let Some(val) = change {
+                    s.set_config_option(cfg_id, val);
+                }
+            }
+            self.mode = Mode::Normal;
         }
     }
 
@@ -4978,6 +5396,134 @@ mod tests {
         app.handle_key(key(KeyCode::Char('k')));
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn model_picker_groups_orchestrator_filters_and_cycles_fields() {
+        use crate::agent::acp::{
+            EffortInfo, EffortState, ExtraConfigOption, ModelInfo, ModelState, SelectOptionInfo,
+        };
+        let (mut app, _) = app_with_session();
+        app.sessions[0].models = ModelState {
+            current: Some("gemini-pro-orchestrator".into()),
+            available: vec![
+                ModelInfo {
+                    id: "gemini-4-neon".into(),
+                    name: "Gemini Neon".into(),
+                },
+                ModelInfo {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    name: "Orchestrator (Neon)".into(),
+                },
+                ModelInfo {
+                    id: "gemini-pro-orchestrator".into(),
+                    name: "Orchestrator (Carbon)".into(),
+                },
+                ModelInfo {
+                    id: "claude-opus-5-5".into(),
+                    name: "Claude Opus 5.5".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        app.sessions[0].effort = EffortState {
+            current: Some("medium".into()),
+            available: vec![
+                EffortInfo {
+                    id: "low".into(),
+                    name: "Low".into(),
+                    description: None,
+                },
+                EffortInfo {
+                    id: "medium".into(),
+                    name: "Medium".into(),
+                    description: None,
+                },
+                EffortInfo {
+                    id: "high".into(),
+                    name: "High".into(),
+                    description: None,
+                },
+            ],
+            config_id: Some("thought_level".into()),
+        };
+        app.sessions[0].extra_config = vec![ExtraConfigOption {
+            id: "executor".into(),
+            name: "Executor".into(),
+            category: None,
+            current: Some("helium".into()),
+            available: vec![
+                SelectOptionInfo {
+                    id: "helium".into(),
+                    name: "Gemini Helium".into(),
+                    description: None,
+                },
+                SelectOptionInfo {
+                    id: "hydrogen".into(),
+                    name: "Gemini Hydrogen".into(),
+                    description: None,
+                },
+            ],
+        }];
+
+        app.open_models();
+        assert_eq!(app.mode, Mode::Model);
+        let rows = app.model_rows();
+        assert_eq!(rows.len(), 3, "two Orchestrator variants collapse into one");
+        assert_eq!(rows[1].label, "Orchestrator");
+        assert!(rows[1].is_orchestrator);
+        assert_eq!(rows[1].variants.len(), 2);
+        assert_eq!(app.model_cursor, 1, "starts on grouped Orchestrator row");
+        assert_eq!(
+            app.model_variant_cursor, 1,
+            "starts on current variant (Carbon)"
+        );
+
+        // Orchestrator row exposes List, Variant, ExtraConfig("executor"), and Effort.
+        assert_eq!(
+            app.model_fields(),
+            vec![
+                ModelField::List,
+                ModelField::Variant,
+                ModelField::ExtraConfig("executor".into()),
+                ModelField::Effort,
+            ]
+        );
+
+        // Tab to Variant and cycle Left to Neon.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.model_focus, ModelField::Variant);
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.model_variant_cursor, 0);
+
+        // Tab to ExtraConfig("executor") and cycle Right to Hydrogen.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.model_focus, ModelField::ExtraConfig("executor".into()));
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.model_extra_cursors.get("executor").copied(), Some(1));
+
+        // Tab to Effort slider and step Right to High (clamped at end).
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.model_focus, ModelField::Effort);
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.model_effort_cursor, Some(2));
+
+        // `/` activates search and filters by variant name.
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.model_search_active);
+        for c in "carbon".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let filtered = app.model_rows();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "Orchestrator");
+
+        // Esc clears search and exits search mode.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.model_search_active);
+        assert!(app.model_search.is_empty());
+        assert_eq!(app.model_rows().len(), 3);
     }
 
     #[test]
@@ -7097,6 +7643,7 @@ mod tests {
                 models: Default::default(),
                 effort: Default::default(),
                 modes: Default::default(),
+                extra_config: Vec::new(),
                 commands: Vec::new(),
                 usage: None,
             })),

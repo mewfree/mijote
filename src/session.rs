@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::acp::{
     AcpClient, AvailableCommand, CacheTtl, CancelHandle, CostInfo, EffortState, ElicitationRequest,
-    ElicitationResponse, Event, ModelState, PermissionRequest, SessionModeState, SteerHandle,
-    StopReason, SubagentState, SubagentUpdate, TokenUsage, ToolContent, UsageUpdate,
+    ElicitationResponse, Event, ExtraConfigOption, ModelState, PermissionRequest, SessionModeState,
+    SteerHandle, StopReason, SubagentState, SubagentUpdate, TokenUsage, ToolContent, UsageUpdate,
 };
 use crate::agent::{install, AgentSpec};
 use crate::files::ImageAttachment;
@@ -278,6 +278,7 @@ pub struct ReadyInfo {
     pub models: ModelState,
     pub effort: EffortState,
     pub modes: SessionModeState,
+    pub extra_config: Vec<ExtraConfigOption>,
     pub commands: Vec<AvailableCommand>,
     pub usage: Option<UsageUpdate>,
 }
@@ -402,6 +403,10 @@ enum WorkerCmd {
     SetModel(String),
     SetEffort(String),
     SetMode(String),
+    SetConfigOption {
+        config_id: String,
+        value: String,
+    },
     Reset {
         preferred_model: Option<String>,
         preferred_effort: Option<String>,
@@ -446,6 +451,9 @@ pub struct Session {
     preferred_effort: Option<String>,
     /// Execution/permission modes the agent advertised; empty if unsupported.
     pub modes: SessionModeState,
+    /// Additional select config options advertised beyond model/thought_level/mode
+    /// (e.g. future planner/executor options).
+    pub extra_config: Vec<ExtraConfigOption>,
     /// Session mode to apply once the agent is up (from `--mode` or restored record).
     preferred_mode: Option<String>,
     /// Slash commands advertised by the agent (`available_commands_update`).
@@ -656,6 +664,7 @@ impl Session {
             effort: EffortState::default(),
             preferred_effort: None,
             modes: SessionModeState::default(),
+            extra_config: Vec::new(),
             preferred_mode: None,
             commands: Vec::new(),
             usage: SessionUsage::default(),
@@ -882,6 +891,21 @@ impl Session {
     /// Human name of the session mode in use.
     pub fn session_mode_name(&self) -> Option<String> {
         self.session_mode().map(|id| self.modes.display(id))
+    }
+
+    /// Ask the agent to switch an arbitrary ACP `configOptions` select entry
+    /// (only between turns), e.g. planner/executor options when advertised.
+    pub fn set_config_option(&mut self, config_id: String, value: String) {
+        if self.can_prompt()
+            && self
+                .extra_config
+                .iter()
+                .any(|o| o.id == config_id && o.available.iter().any(|a| a.id == value))
+        {
+            let _ = self
+                .cmd_tx
+                .send(WorkerCmd::SetConfigOption { config_id, value });
+        }
     }
 
     /// Ask the agent to switch session modes (only between turns).
@@ -1284,6 +1308,7 @@ impl Session {
                 self.effort = info.effort;
                 self.preferred_effort = None;
                 self.modes = info.modes;
+                self.extra_config = info.extra_config;
                 self.preferred_mode = None;
                 self.commands = info.commands;
                 if let Some(u) = info.usage {
@@ -1434,6 +1459,7 @@ impl Session {
                 models,
                 effort,
                 modes,
+                extra,
             } => {
                 let model_updated = models.is_some();
                 if let Some(m) = models {
@@ -1473,6 +1499,7 @@ impl Session {
                 } else if self.modes.config_id.is_some() {
                     self.modes = SessionModeState::default();
                 }
+                self.extra_config = extra;
             }
             Event::AvailableCommands(cmds) => {
                 self.commands = cmds;
@@ -1777,6 +1804,7 @@ fn build_ready_info(client: &AcpClient, sid: &str, resume_outcome: ResumeOutcome
         models: client.models().clone(),
         effort: client.effort().clone(),
         modes: client.modes().clone(),
+        extra_config: client.extra_config().to_vec(),
         commands: client.commands().to_vec(),
         usage: client.usage().cloned(),
     }
@@ -1882,6 +1910,7 @@ fn worker(
                                 models: Some(client.models().clone()),
                                 effort,
                                 modes,
+                                extra: client.extra_config().to_vec(),
                             }));
                             if client.commands() != prev_cmds.as_slice() {
                                 send(UiMsg::Event(Event::AvailableCommands(
@@ -1913,6 +1942,7 @@ fn worker(
                                     models: None,
                                     effort: Some(client.effort().clone()),
                                     modes,
+                                    extra: client.extra_config().to_vec(),
                                 }));
                             }
                             if client.commands() != prev_cmds.as_slice() {
@@ -1944,6 +1974,7 @@ fn worker(
                                     models: None,
                                     effort,
                                     modes: Some(client.modes().clone()),
+                                    extra: client.extra_config().to_vec(),
                                 }));
                             } else {
                                 send(UiMsg::Event(Event::ModeChanged(id)));
@@ -1960,6 +1991,37 @@ fn worker(
                             }
                         }
                         Err(e) => send(UiMsg::ModeFailed(e.to_string())),
+                    }
+                    continue;
+                }
+                WorkerCmd::SetConfigOption { config_id, value } => {
+                    let prev_cmds = client.commands().to_vec();
+                    let prev_usage = client.usage().cloned();
+                    match client.set_config_option(&sid, &config_id, &value) {
+                        Ok(()) => {
+                            let effort = (!client.effort().available.is_empty())
+                                .then(|| client.effort().clone());
+                            let modes = (!client.modes().available.is_empty()
+                                && client.modes().config_id.is_some())
+                            .then(|| client.modes().clone());
+                            send(UiMsg::Event(Event::ConfigOptionsUpdated {
+                                models: Some(client.models().clone()),
+                                effort,
+                                modes,
+                                extra: client.extra_config().to_vec(),
+                            }));
+                            if client.commands() != prev_cmds.as_slice() {
+                                send(UiMsg::Event(Event::AvailableCommands(
+                                    client.commands().to_vec(),
+                                )));
+                            }
+                            if client.usage() != prev_usage.as_ref() {
+                                if let Some(u) = client.usage().cloned() {
+                                    send(UiMsg::Event(Event::UsageUpdated(u)));
+                                }
+                            }
+                        }
+                        Err(e) => send(UiMsg::ModelFailed(e.to_string())),
                     }
                     continue;
                 }
@@ -2202,6 +2264,7 @@ mod tests {
             }),
             effort: None,
             modes: None,
+            extra: Vec::new(),
         }));
         assert_eq!(s.model_name().as_deref(), Some("Haiku"));
         assert!(s.effort.available.is_empty());
@@ -2264,6 +2327,7 @@ mod tests {
             models: None,
             effort: None,
             modes: None,
+            extra: Vec::new(),
         }));
         assert_eq!(s.session_mode(), Some("bypassPermissions"));
 
@@ -2275,6 +2339,7 @@ mod tests {
             models: None,
             effort: None,
             modes: Some(cfg_modes),
+            extra: Vec::new(),
         }));
         assert_eq!(s.session_mode_name().as_deref(), Some("Plan Mode"));
         assert_eq!(
@@ -2670,6 +2735,7 @@ mod tests {
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
+            extra_config: Vec::new(),
             commands: Vec::new(),
             usage: None,
         })));
@@ -2978,6 +3044,7 @@ for line in sys.stdin:
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
+            extra_config: Vec::new(),
             commands: Vec::new(),
             usage: None,
         })));
@@ -3077,6 +3144,7 @@ for line in sys.stdin:
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
+            extra_config: Vec::new(),
             commands: Vec::new(),
             usage: None,
         })));

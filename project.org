@@ -152,3 +152,6 @@ Local =/clear= slash command (=src/app.rs=, =src/session.rs=, =src/agent/acp.rs=
 
 ** DONE ACP: native subagent sessions
 Advertised =clientCapabilities.subagents= in =src/agent/acp.rs=, parsed =subagent_update= / =session_message= / =session_message_chunk=, routed child-session =session/update= traffic (including nested subagents while isolating root session usage/config and clearing child ids on reset), captured =sessionId= on permission and elicitation requests, persisted child transcripts in =Entry::Subagent= (=src/session.rs=), and rendered collapsible subagent blocks with live pulse, nested trees, activity counts, and subagent modal attribution (=src/ui/mod.rs=, =src/main.rs=, =src/app.rs=).
+
+** DONE Model picker: search, Orchestrator grouping, and effort slider
+Upgraded =Mode::Model= with =/= live search filtering, grouping of =Orchestrator (<variant>)= models into a single =Orchestrator= row with =Planner=/variant selector, inline =Effort= dot-and-line slider, =Tab=/=Shift-Tab= and =←/→= field navigation (=src/app.rs=, =src/ui/mod.rs=), and generic ACP =ExtraConfigOption= parsing + =session/set_config_option= forwarding (=src/agent/acp.rs=, =src/session.rs=) so future agents advertising planner/executor/effort options work automatically.

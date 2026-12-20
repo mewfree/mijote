@@ -29,8 +29,8 @@ use crate::agent::acp::{
 };
 use crate::agent::install::AgentStatus;
 use crate::app::{
-    App, Confirm, FieldDraft, MentionPopup, Mode, QuestionDraft, SidebarHit, SidebarHitAction,
-    SidebarItem, SlashPopup,
+    App, Confirm, FieldDraft, MentionPopup, Mode, ModelField, QuestionDraft, SidebarHit,
+    SidebarHitAction, SidebarItem, SlashPopup,
 };
 use crate::git_status::{ChecksState, PrInfo, PrState, ReviewState};
 use crate::session::{CacheStatus, Entry, Session, SessionUsage, Status};
@@ -4149,39 +4149,286 @@ fn render_history(f: &mut Frame, app: &App) {
     f.render_stateful_widget(list, list_area, &mut state);
 }
 
+/// Build a dot-and-line effort slider like `●━━━●━━━○───○  high`.
+fn effort_slider_spans(idx: usize, total: usize, label: &str, focused: bool) -> Vec<Span<'static>> {
+    let seg = if total <= 4 { 4 } else { 2 };
+    let mut active = String::new();
+    let mut inactive = String::new();
+    for i in 0..total {
+        if i <= idx {
+            if i > 0 {
+                for _ in 0..seg {
+                    active.push('━');
+                }
+            }
+            active.push('●');
+        } else {
+            for _ in 0..seg {
+                inactive.push('─');
+            }
+            inactive.push('○');
+        }
+    }
+    let active_style = if focused { BOLD.fg(ACCENT) } else { BOLD };
+    let label_style = if focused { BOLD.fg(ACCENT) } else { DIM };
+    vec![
+        Span::styled(active, active_style),
+        Span::styled(inactive, DIM),
+        Span::styled(format!("  {label}"), label_style),
+    ]
+}
+
 fn render_models(f: &mut Frame, app: &App) {
     let Some(s) = app.current() else { return };
     let current = s.model();
-    let area = centered(f.area(), 52, s.models.available.len() as u16 + 4);
-    let items: Vec<ListItem> = s
-        .models
-        .available
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let mark = if current == Some(m.id.as_str()) {
-                " ✓"
-            } else {
-                ""
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{} ", i + 1), DIM),
-                Span::raw(format!("{}{mark}", m.name)),
-            ]))
-        })
-        .collect();
-    let mut state = ListState::default();
-    state.select(Some(app.model_cursor));
-    let list = List::new(items)
-        .block(modal(
-            "model",
-            ACCENT,
-            hint_line(&[("Enter", "choose"), ("Esc", "close")]),
-        ))
-        .highlight_symbol("▌ ")
-        .highlight_style(BOLD.fg(ACCENT).bg(SELECTED_BG));
+    let rows = app.model_rows();
+    let active_row = rows.get(app.model_cursor);
+    let extra_opts = app.visible_model_extra_options();
+    let has_variant_selector = active_row.is_some_and(|r| r.variants.len() > 1);
+    let has_effort_slider = !s.effort.available.is_empty();
+    let mut sub_rows = 0u16;
+    if has_variant_selector {
+        sub_rows += 1;
+    }
+    sub_rows += extra_opts.len() as u16;
+    if has_effort_slider {
+        sub_rows += 1;
+    }
+
+    let list_rows = rows.len().clamp(1, 10) as u16;
+    let extra_panel_h = if sub_rows > 0 { sub_rows + 1 } else { 0 };
+    // border (2) + search (1) + blank (1) + list + optional divider & sub-rows
+    let height = 4 + list_rows + extra_panel_h;
+    let width = if sub_rows > 0 { 68 } else { 56 };
+    let area = centered(f.area(), width, height);
+
+    let hints = if app.model_search_active {
+        hint_line(&[
+            ("↑/↓", "nav"),
+            ("Enter", "choose"),
+            ("Tab", "field"),
+            ("Esc", "done"),
+        ])
+    } else if sub_rows > 0 {
+        hint_line(&[
+            ("/", "search"),
+            ("↑/↓", "nav"),
+            ("←/→", "adjust"),
+            ("Tab", "field"),
+            ("Enter", "choose"),
+            ("Esc", "close"),
+        ])
+    } else {
+        hint_line(&[("/", "search"), ("Enter", "choose"), ("Esc", "close")])
+    };
+
+    let blk = modal("model", ACCENT, hints);
+    let inner = blk.inner(area);
     f.render_widget(Clear, area);
-    f.render_stateful_widget(list, area, &mut state);
+    f.render_widget(blk, area);
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+
+    let mut constraints = vec![
+        Constraint::Length(1), // Search
+        Constraint::Length(1), // Spacer
+        Constraint::Length(list_rows),
+    ];
+    if sub_rows > 0 {
+        constraints.push(Constraint::Length(1)); // Divider
+        constraints.push(Constraint::Length(sub_rows));
+    }
+    let chunks = Layout::vertical(constraints).split(inner);
+
+    // 1. Search bar
+    let search_spans = if app.model_search_active {
+        vec![
+            Span::styled(" Search: ", DIM),
+            Span::raw(app.model_search.clone()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]
+    } else if app.model_search.is_empty() {
+        vec![
+            Span::styled(" Search: ", DIM),
+            Span::styled("press / to filter", DIM),
+        ]
+    } else {
+        vec![
+            Span::styled(" Search: ", DIM),
+            Span::raw(app.model_search.clone()),
+        ]
+    };
+    f.render_widget(Paragraph::new(Line::from(search_spans)), chunks[0]);
+
+    // 2. Model list
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled("  no matching models", DIM))),
+            chunks[2],
+        );
+    } else {
+        let list_focused = app.model_focus == ModelField::List;
+        let items: Vec<ListItem> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let is_current = current.is_some_and(|c| row.variants.iter().any(|v| v.id == c));
+                let mut spans = vec![
+                    Span::styled(format!("{} ", i + 1), DIM),
+                    Span::raw(row.label.clone()),
+                ];
+                if row.variants.len() > 1 && i != app.model_cursor {
+                    if let Some(cur_var) =
+                        current.and_then(|c| row.variants.iter().find(|v| v.id == c))
+                    {
+                        spans.push(Span::styled(format!(" ({})", cur_var.short_label), DIM));
+                    }
+                }
+                if is_current {
+                    spans.push(Span::styled("  (current)", DIM));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(app.model_cursor));
+        let highlight_style = if list_focused {
+            BOLD.fg(ACCENT).bg(SELECTED_BG)
+        } else {
+            Style::default().fg(ACCENT)
+        };
+        let list = List::new(items)
+            .highlight_symbol(if list_focused { "▌ " } else { "  " })
+            .highlight_style(highlight_style);
+        f.render_stateful_widget(list, chunks[2], &mut state);
+    }
+
+    // 3. Optional divider + sub-fields (Orchestrator variants / extra ACP options / Effort)
+    if sub_rows > 0 {
+        let div = "─".repeat(chunks[3].width as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(div, DIM))),
+            chunks[3],
+        );
+
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(row) = active_row.filter(|r| r.variants.len() > 1) {
+            let focused = app.model_focus == ModelField::Variant;
+            let vi = app
+                .model_variant_cursor
+                .min(row.variants.len().saturating_sub(1));
+            let var = &row.variants[vi];
+            let role = if row.is_orchestrator {
+                "Planner "
+            } else {
+                "Variant "
+            };
+            let marker = if focused { "▸ " } else { "  " };
+            let arrow_style = if focused {
+                Style::default().fg(ACCENT)
+            } else {
+                DIM
+            };
+            let val_style = if focused {
+                BOLD.fg(ACCENT)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, arrow_style),
+                Span::styled(format!("{role:<10}"), if focused { BOLD } else { DIM }),
+                Span::styled("◂ ", arrow_style),
+                Span::styled(format!("[{}]", var.short_label), val_style),
+                Span::styled(" ▸  ", arrow_style),
+                Span::styled(format!("{} of {}", vi + 1, row.variants.len()), DIM),
+            ]));
+        }
+
+        for opt in &extra_opts {
+            let focused = matches!(&app.model_focus, ModelField::ExtraConfig(id) if id == &opt.id);
+            let ci = app
+                .model_extra_cursors
+                .get(&opt.id)
+                .copied()
+                .unwrap_or(0)
+                .min(opt.available.len().saturating_sub(1));
+            let val = &opt.available[ci];
+            let marker = if focused { "▸ " } else { "  " };
+            let arrow_style = if focused {
+                Style::default().fg(ACCENT)
+            } else {
+                DIM
+            };
+            let lower = format!(
+                "{} {} {}",
+                opt.id,
+                opt.name,
+                opt.category.as_deref().unwrap_or("")
+            )
+            .to_ascii_lowercase();
+            let is_effort_opt = lower.contains("effort") || lower.contains("thought_level");
+            let mut spans = vec![
+                Span::styled(marker, arrow_style),
+                Span::styled(
+                    format!("{:<10}", opt.name),
+                    if focused { BOLD } else { DIM },
+                ),
+            ];
+            if is_effort_opt {
+                spans.extend(effort_slider_spans(
+                    ci,
+                    opt.available.len(),
+                    &val.name,
+                    focused,
+                ));
+            } else {
+                let val_style = if focused {
+                    BOLD.fg(ACCENT)
+                } else {
+                    Style::default()
+                };
+                spans.extend([
+                    Span::styled("◂ ", arrow_style),
+                    Span::styled(format!("[{}]", val.name), val_style),
+                    Span::styled(" ▸  ", arrow_style),
+                    Span::styled(format!("{} of {}", ci + 1, opt.available.len()), DIM),
+                ]);
+            }
+            lines.push(Line::from(spans));
+        }
+
+        if has_effort_slider {
+            let focused = app.model_focus == ModelField::Effort;
+            let ei = app
+                .model_effort_cursor
+                .unwrap_or(0)
+                .min(s.effort.available.len().saturating_sub(1));
+            let eff = &s.effort.available[ei];
+            let marker = if focused { "▸ " } else { "  " };
+            let arrow_style = if focused {
+                Style::default().fg(ACCENT)
+            } else {
+                DIM
+            };
+            let mut spans = vec![
+                Span::styled(marker, arrow_style),
+                Span::styled(
+                    format!("{:<10}", "Effort"),
+                    if focused { BOLD } else { DIM },
+                ),
+            ];
+            spans.extend(effort_slider_spans(
+                ei,
+                s.effort.available.len(),
+                &eff.name,
+                focused,
+            ));
+            lines.push(Line::from(spans));
+        }
+
+        f.render_widget(Paragraph::new(lines), chunks[4]);
+    }
 }
 
 fn render_effort(f: &mut Frame, app: &App) {

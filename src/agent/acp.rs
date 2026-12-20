@@ -427,11 +427,12 @@ pub enum Event {
     /// The agent switched session modes (e.g. legacy `current_mode_update`).
     ModeChanged(String),
     /// The agent pushed a refreshed `configOptions` snapshot (may update model,
-    /// effort, or session mode).
+    /// effort, session mode, or extra select options such as planner/executor).
     ConfigOptionsUpdated {
         models: Option<ModelState>,
         effort: Option<EffortState>,
         modes: Option<SessionModeState>,
+        extra: Vec<ExtraConfigOption>,
     },
     /// The agent advertised or replaced its available slash commands.
     AvailableCommands(Vec<AvailableCommand>),
@@ -703,6 +704,7 @@ impl ModelState {
     }
 
     /// Display name for `id`, falling back to the id itself.
+    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
@@ -785,6 +787,7 @@ impl EffortState {
     }
 
     /// Display name for `id`, falling back to the id itself.
+    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
@@ -905,11 +908,119 @@ impl SessionModeState {
     }
 
     /// Display name for `id`, falling back to the id itself.
+    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
             .find(|m| m.id == id)
             .map_or_else(|| id.to_string(), |m| m.name.clone())
+    }
+}
+
+/// One choice inside an [`ExtraConfigOption`] select.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Additional `type: "select"` ACP `configOptions` entry beyond `model`,
+/// `thought_level`, and `mode` (for example future planner/executor or
+/// per-role effort options).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub current: Option<String>,
+    pub available: Vec<SelectOptionInfo>,
+}
+
+impl ExtraConfigOption {
+    /// Extract all non-standard select options from a `configOptions` array.
+    pub fn vec_from_config_options(options: &Value) -> Vec<Self> {
+        let Some(arr) = options.as_array() else {
+            return Vec::new();
+        };
+        let model_id = ModelState::from_config_options(options).and_then(|m| m.config_id);
+        let effort_id = EffortState::from_config_options(options).and_then(|e| e.config_id);
+        let mode_id = SessionModeState::from_config_options(options).and_then(|m| m.config_id);
+        let mut out = Vec::new();
+        for opt in arr {
+            let Some(id) = opt.get("id").and_then(non_empty_str) else {
+                continue;
+            };
+            if model_id.as_deref() == Some(id)
+                || effort_id.as_deref() == Some(id)
+                || mode_id.as_deref() == Some(id)
+            {
+                continue;
+            }
+            if let Some(kind) = opt.get("type").and_then(Value::as_str) {
+                if kind != "select" {
+                    continue;
+                }
+            }
+            let Some(raw_opts) = opt.get("options").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut available = Vec::new();
+            for v in raw_opts {
+                let group = v.get("options").and_then(Value::as_array);
+                for item in group.map_or(std::slice::from_ref(v), Vec::as_slice) {
+                    let item_id = str_of(item, "value");
+                    if item_id.is_empty() {
+                        continue;
+                    }
+                    let name = item
+                        .get("name")
+                        .and_then(non_empty_str)
+                        .map_or_else(|| item_id.clone(), str::to_string);
+                    let description = item
+                        .get("description")
+                        .and_then(non_empty_str)
+                        .map(str::to_string);
+                    available.push(SelectOptionInfo {
+                        id: item_id,
+                        name,
+                        description,
+                    });
+                }
+            }
+            if available.is_empty() {
+                continue;
+            }
+            let name = opt
+                .get("name")
+                .and_then(non_empty_str)
+                .map_or_else(|| id.to_string(), str::to_string);
+            let category = opt
+                .get("category")
+                .and_then(non_empty_str)
+                .map(str::to_string);
+            let current = opt
+                .get("currentValue")
+                .and_then(non_empty_str)
+                .map(str::to_string);
+            out.push(Self {
+                id: id.to_string(),
+                name,
+                category,
+                current,
+                available,
+            });
+        }
+        out
+    }
+
+    /// Display name for `id`, falling back to the id itself.
+    #[allow(dead_code)]
+    pub fn display(&self, id: &str) -> String {
+        self.available
+            .iter()
+            .find(|o| o.id == id)
+            .map_or_else(|| id.to_string(), |o| o.name.clone())
     }
 }
 
@@ -983,6 +1094,7 @@ pub struct AcpClient {
     models: ModelState,
     effort: EffortState,
     modes: SessionModeState,
+    extra_config: Vec<ExtraConfigOption>,
     commands: Vec<AvailableCommand>,
     usage: Option<UsageUpdate>,
     active_session_id: Option<String>,
@@ -1030,6 +1142,7 @@ impl AcpClient {
             models: ModelState::default(),
             effort: EffortState::default(),
             modes: SessionModeState::default(),
+            extra_config: Vec::new(),
             commands: Vec::new(),
             usage: None,
             active_session_id: None,
@@ -1122,6 +1235,7 @@ impl AcpClient {
                 models,
                 effort,
                 modes,
+                extra,
             } => {
                 if let Some(m) = models {
                     self.models = m.clone();
@@ -1132,6 +1246,7 @@ impl AcpClient {
                 } else if self.modes.config_id.is_some() {
                     self.modes = SessionModeState::default();
                 }
+                self.extra_config = extra.clone();
             }
             Event::AvailableCommands(cmds) => {
                 self.commands = cmds.clone();
@@ -1445,6 +1560,7 @@ impl AcpClient {
         self.models = ModelState::default();
         self.effort = EffortState::default();
         self.modes = SessionModeState::default();
+        self.extra_config.clear();
     }
 
     fn apply_session_setup_response(&mut self, result: &Value) {
@@ -1462,6 +1578,7 @@ impl AcpClient {
             } else if let Some(modes) = result.get("modes") {
                 self.modes = SessionModeState::parse(modes);
             }
+            self.extra_config = ExtraConfigOption::vec_from_config_options(opts);
         } else {
             if let Some(models) = result.get("models") {
                 self.models = ModelState::parse(models);
@@ -1585,6 +1702,12 @@ impl AcpClient {
         &self.modes
     }
 
+    /// Additional select config options advertised by the agent beyond model,
+    /// thought_level, and mode (empty if none).
+    pub fn extra_config(&self) -> &[ExtraConfigOption] {
+        &self.extra_config
+    }
+
     /// Slash commands the agent advertised for the session (empty if none).
     pub fn commands(&self) -> &[AvailableCommand] {
         &self.commands
@@ -1621,6 +1744,7 @@ impl AcpClient {
         } else if self.modes.config_id.is_some() {
             self.modes = SessionModeState::default();
         }
+        self.extra_config = ExtraConfigOption::vec_from_config_options(opts);
     }
 
     /// Switch the session's model. Agents that do not support it answer with
@@ -1691,6 +1815,26 @@ impl AcpClient {
                 )?;
                 self.modes.current = Some(mode_id.to_string());
             }
+        }
+        Ok(())
+    }
+
+    /// Switch an arbitrary ACP `configOptions` select entry via
+    /// `session/set_config_option` (e.g. planner/executor options).
+    pub fn set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), AcpError> {
+        let result = self.call_quiet(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": config_id, "value": value}),
+        )?;
+        if let Some(opts) = result.get("configOptions") {
+            self.sync_config_options(opts, None, None, None);
+        } else if let Some(opt) = self.extra_config.iter_mut().find(|o| o.id == config_id) {
+            opt.current = Some(value.to_string());
         }
         Ok(())
     }
@@ -1856,6 +2000,7 @@ fn parse_update(u: &Value) -> Event {
                 models: ModelState::from_config_options(opts),
                 effort: EffortState::from_config_options(opts),
                 modes: SessionModeState::from_config_options(opts),
+                extra: ExtraConfigOption::vec_from_config_options(opts),
             },
             None => Event::Other(kind),
         },
@@ -2501,6 +2646,7 @@ case "$l" in *'"modelId":"b"'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';; *)
                 models: Some(m),
                 effort: None,
                 modes: None,
+                extra: Vec::new(),
             }
         );
         assert!(ModelState::from_config_options(&json!([])).is_none());
@@ -2548,6 +2694,7 @@ case "$l" in *'"modelId":"b"'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';; *)
                 models: ModelState::from_config_options(&claude_opts),
                 effort: Some(e),
                 modes: None,
+                extra: Vec::new(),
             }
         );
         assert!(EffortState::from_config_options(&json!([])).is_none());
@@ -2684,8 +2831,69 @@ for line in sys.stdin:
                 models: None,
                 effort: None,
                 modes: Some(m),
+                extra: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn extra_config_options_parse_planner_and_executor_selects() {
+        let opts = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "orchestrator",
+                "options": [{"value": "orchestrator", "name": "Orchestrator"}]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "high", "name": "High"}]
+            },
+            {
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [{"value": "default", "name": "Default"}]
+            },
+            {
+                "id": "planner",
+                "name": "Planner",
+                "type": "select",
+                "currentValue": "neon",
+                "options": [
+                    {"value": "neon", "name": "Gemini Neon"},
+                    {"value": "carbon", "name": "Gemini Carbon"}
+                ]
+            },
+            {
+                "id": "executor_effort",
+                "name": "Executor Effort",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "high", "name": "High"}
+                ]
+            },
+            {
+                "id": "verbose",
+                "name": "Verbose",
+                "type": "boolean",
+                "currentValue": true
+            }
+        ]);
+        let extra = ExtraConfigOption::vec_from_config_options(&opts);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0].id, "planner");
+        assert_eq!(extra[0].current.as_deref(), Some("neon"));
+        assert_eq!(extra[0].display("carbon"), "Gemini Carbon");
+        assert_eq!(extra[1].id, "executor_effort");
+        assert_eq!(extra[1].available.len(), 2);
 
         let legacy = json!({
             "currentModeId": "ask",
