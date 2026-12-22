@@ -14,7 +14,9 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub enum ClipboardImage {
     /// Raw encoded image bytes (PNG, JPEG, GIF, or WebP).
     Bytes { data: Vec<u8>, mime_type: String },
-    /// A local file path copied to the clipboard (e.g. Finder Cmd-C).
+    /// A local file path copied to the clipboard (e.g. Finder Cmd-C). Only the
+    /// macOS reader produces this.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     File(PathBuf),
 }
 

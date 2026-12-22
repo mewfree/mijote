@@ -74,7 +74,7 @@ fn status_with(
     if !installed {
         return match spec.install {
             Install::Npm { .. } => AgentStatus::NeedsInstall,
-            Install::None | Install::Manual(_) => AgentStatus::Missing,
+            Install::None => AgentStatus::Missing,
         };
     }
     let exists = |rel: &str| home.is_some_and(|h| h.join(rel).exists());
@@ -124,7 +124,6 @@ pub fn ensure(spec: &AgentSpec) -> Result<PathBuf, InstallError> {
             spec.bin.to_string(),
             "install the agent CLI itself",
         )),
-        Install::Manual(hint) => Err(InstallError::Manual(spec.bin.to_string(), hint)),
         Install::Npm { package, version } => {
             npm_install(&managed_dir(spec), package, version)?;
             let program = managed_bin(spec);
@@ -163,17 +162,20 @@ mod tests {
     use crate::agent::find;
 
     #[test]
-    fn manual_agent_reports_hint_instead_of_installing() {
+    fn unmanaged_agent_reports_hint_instead_of_installing() {
         let spec = AgentSpec {
             id: "manual-test",
             name: "Manual Test",
             bin: "mijote-nonexistent-manual-bin",
             args: &[],
-            install: Install::Manual("install manually"),
+            install: Install::None,
             note: "",
         };
         let err = ensure(&spec).unwrap_err();
-        assert!(matches!(err, InstallError::Manual(_, "install manually")));
+        assert!(matches!(
+            err,
+            InstallError::Manual(_, "install the agent CLI itself")
+        ));
     }
 
     #[test]
@@ -182,14 +184,6 @@ mod tests {
         let codex = find("codex").unwrap();
         let agy = find("antigravity").unwrap();
         let vibe = find("vibe").unwrap();
-        let manual = AgentSpec {
-            id: "manual-test",
-            name: "Manual",
-            bin: "manual",
-            args: &[],
-            install: Install::Manual("hint"),
-            note: "",
-        };
 
         assert_eq!(
             status_with(false, claude, None, |_| true),
@@ -205,10 +199,6 @@ mod tests {
         );
         assert_eq!(
             status_with(false, vibe, None, |_| true),
-            AgentStatus::Missing
-        );
-        assert_eq!(
-            status_with(false, &manual, None, |_| true),
             AgentStatus::Missing
         );
     }
