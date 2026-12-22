@@ -10,12 +10,16 @@ mod store;
 mod ui;
 mod worktree;
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 
-use agent::acp::{AcpClient, ElicitationResponse, Event, FieldKind, StopReason};
+use agent::acp::{
+    AcpClient, ElicitationRequest, ElicitationResponse, Event, FieldKind, SelectOptionInfo,
+    StopReason,
+};
 
 #[derive(Parser)]
 #[command(name = "mijote", version, about)]
@@ -145,15 +149,7 @@ fn ask(
         if state.available.is_empty() {
             bail!("{} does not offer effort selection", spec.name);
         }
-        let Some(chosen) = state
-            .available
-            .iter()
-            .find(|e| e.id.eq_ignore_ascii_case(want) || e.name.eq_ignore_ascii_case(want))
-            .map(|e| e.id.clone())
-        else {
-            let names: Vec<_> = state.available.iter().map(|e| e.name.as_str()).collect();
-            bail!("unknown effort `{want}`; try: {}", names.join(", "));
-        };
+        let chosen = find_option("effort", &state.available, want)?;
         client.set_effort(&session, &chosen)?;
     }
     if let Some(want) = mode {
@@ -161,15 +157,7 @@ fn ask(
         if state.available.is_empty() {
             bail!("{} does not offer session modes", spec.name);
         }
-        let Some(chosen) = state
-            .available
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(want) || m.name.eq_ignore_ascii_case(want))
-            .map(|m| m.id.clone())
-        else {
-            let names: Vec<_> = state.available.iter().map(|m| m.name.as_str()).collect();
-            bail!("unknown mode `{want}`; try: {}", names.join(", "));
-        };
+        let chosen = find_option("mode", &state.available, want)?;
         client.set_mode(&session, &chosen)?;
     }
 
@@ -246,142 +234,8 @@ fn ask(
             req.options.get(n.checked_sub(1)?).map(|o| o.id.clone())
         },
         |req| {
-            eprintln!("\nquestion: {}", req.message);
-            let mut content = serde_json::Map::new();
-            for item in app::pair_question_fields(&req.fields) {
-                let field = &req.fields[item.field_idx];
-                let custom = item.custom_idx.map(|ci| &req.fields[ci]);
-                if let Some(t) = &field.title {
-                    eprintln!("  {t}");
-                }
-                if let Some(d) = &field.description {
-                    eprintln!("  {d}");
-                }
-                match &field.kind {
-                    FieldKind::SingleSelect { options, .. } => {
-                        for (i, o) in options.iter().enumerate() {
-                            eprintln!("    {}) {}", i + 1, o.label);
-                        }
-                        if let Some(c) = custom {
-                            let label = c.title.as_deref().unwrap_or("Other");
-                            eprintln!("    {}) {label}", options.len() + 1);
-                        }
-                        eprint!("  choice (empty = skip): ");
-                        let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line).is_err() {
-                            return ElicitationResponse::Cancel;
-                        }
-                        if let Ok(n) = line.trim().parse::<usize>() {
-                            if let Some(opt) = n.checked_sub(1).and_then(|i| options.get(i)) {
-                                content.insert(
-                                    field.key.clone(),
-                                    serde_json::Value::String(opt.value.clone()),
-                                );
-                            } else if let Some(c) = custom.filter(|_| n == options.len() + 1) {
-                                let label = c.title.as_deref().unwrap_or("Other");
-                                eprint!("  {label}: ");
-                                let mut custom_line = String::new();
-                                if std::io::stdin().read_line(&mut custom_line).is_err() {
-                                    return ElicitationResponse::Cancel;
-                                }
-                                let trimmed = custom_line.trim();
-                                if !trimmed.is_empty() {
-                                    content.insert(
-                                        c.key.clone(),
-                                        serde_json::Value::String(trimmed.to_string()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    FieldKind::MultiSelect { options, .. } => {
-                        for (i, o) in options.iter().enumerate() {
-                            eprintln!("    {}) {}", i + 1, o.label);
-                        }
-                        if let Some(c) = custom {
-                            let label = c.title.as_deref().unwrap_or("Other");
-                            eprintln!("    {}) {label}", options.len() + 1);
-                        }
-                        eprint!("  choices (comma-separated numbers, empty = skip): ");
-                        let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line).is_err() {
-                            return ElicitationResponse::Cancel;
-                        }
-                        let nums: Vec<usize> = line
-                            .split(',')
-                            .filter_map(|p| p.trim().parse::<usize>().ok())
-                            .collect();
-                        let picked: Vec<serde_json::Value> = nums
-                            .iter()
-                            .filter_map(|n| n.checked_sub(1).and_then(|i| options.get(i)))
-                            .map(|o| serde_json::Value::String(o.value.clone()))
-                            .collect();
-                        if !picked.is_empty() {
-                            content.insert(field.key.clone(), serde_json::Value::Array(picked));
-                        }
-                        if let Some(c) = custom.filter(|_| nums.contains(&(options.len() + 1))) {
-                            let label = c.title.as_deref().unwrap_or("Other");
-                            eprint!("  {label}: ");
-                            let mut custom_line = String::new();
-                            if std::io::stdin().read_line(&mut custom_line).is_err() {
-                                return ElicitationResponse::Cancel;
-                            }
-                            let trimmed = custom_line.trim();
-                            if !trimmed.is_empty() {
-                                content.insert(
-                                    c.key.clone(),
-                                    serde_json::Value::String(trimmed.to_string()),
-                                );
-                            }
-                        }
-                    }
-                    FieldKind::Bool { .. } => {
-                        eprint!("  yes/no (empty = skip): ");
-                        let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line).is_err() {
-                            return ElicitationResponse::Cancel;
-                        }
-                        match line.trim().to_ascii_lowercase().as_str() {
-                            "y" | "yes" | "true" | "1" => {
-                                content.insert(field.key.clone(), serde_json::Value::Bool(true));
-                            }
-                            "n" | "no" | "false" | "0" => {
-                                content.insert(field.key.clone(), serde_json::Value::Bool(false));
-                            }
-                            _ => {}
-                        }
-                    }
-                    FieldKind::Text { .. } | FieldKind::Number { .. } => {
-                        eprint!("  answer (empty = skip): ");
-                        let mut line = String::new();
-                        if std::io::stdin().read_line(&mut line).is_err() {
-                            return ElicitationResponse::Cancel;
-                        }
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            match &field.kind {
-                                FieldKind::Number { integer: true, .. } => {
-                                    if let Ok(v) = trimmed.parse::<i64>() {
-                                        content.insert(field.key.clone(), serde_json::json!(v));
-                                    }
-                                }
-                                FieldKind::Number { integer: false, .. } => {
-                                    if let Ok(v) = trimmed.parse::<f64>() {
-                                        content.insert(field.key.clone(), serde_json::json!(v));
-                                    }
-                                }
-                                _ => {
-                                    content.insert(
-                                        field.key.clone(),
-                                        serde_json::Value::String(trimmed.to_string()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ElicitationResponse::Accept(content)
+            answer_questions(req, &mut std::io::stdin().lock(), &mut std::io::stderr())
+                .map_or(ElicitationResponse::Cancel, ElicitationResponse::Accept)
         },
     )?;
     println!();
@@ -392,6 +246,124 @@ fn ask(
         eprintln!("stopped: {stop:?}");
     }
     Ok(())
+}
+
+/// Id of the option whose id or name matches `want`, ignoring case.
+fn find_option(kind: &str, options: &[SelectOptionInfo], want: &str) -> Result<String> {
+    if let Some(o) = options
+        .iter()
+        .find(|o| o.id.eq_ignore_ascii_case(want) || o.name.eq_ignore_ascii_case(want))
+    {
+        return Ok(o.id.clone());
+    }
+    let names: Vec<_> = options.iter().map(|o| o.name.as_str()).collect();
+    bail!("unknown {kind} `{want}`; try: {}", names.join(", "))
+}
+
+/// Ask each question of an elicitation on a plain terminal and collect the
+/// answers. Blank or unusable input skips a field.
+fn answer_questions<R: BufRead, W: Write>(
+    req: &ElicitationRequest,
+    reader: &mut R,
+    out: &mut W,
+) -> std::io::Result<serde_json::Map<String, Value>> {
+    let mut content = serde_json::Map::new();
+    writeln!(out, "\nquestion: {}", req.message)?;
+    for item in app::pair_question_fields(&req.fields) {
+        let field = &req.fields[item.field_idx];
+        let custom = item.custom_idx.map(|ci| &req.fields[ci]);
+        if let Some(t) = &field.title {
+            writeln!(out, "  {t}")?;
+        }
+        if let Some(d) = &field.description {
+            writeln!(out, "  {d}")?;
+        }
+        match &field.kind {
+            FieldKind::SingleSelect { options, .. } | FieldKind::MultiSelect { options, .. } => {
+                let multi = matches!(field.kind, FieldKind::MultiSelect { .. });
+                let other = custom.map(|c| (c, c.title.as_deref().unwrap_or("Other")));
+                for (i, o) in options.iter().enumerate() {
+                    writeln!(out, "    {}) {}", i + 1, o.label)?;
+                }
+                if let Some((_, label)) = other {
+                    writeln!(out, "    {}) {label}", options.len() + 1)?;
+                }
+                let nums: Vec<usize> = if multi {
+                    ask_line(
+                        reader,
+                        out,
+                        "  choices (comma-separated numbers, empty = skip): ",
+                    )?
+                    .split(',')
+                    .filter_map(|p| p.trim().parse().ok())
+                    .collect()
+                } else {
+                    let line = ask_line(reader, out, "  choice (empty = skip): ")?;
+                    line.parse().ok().into_iter().collect()
+                };
+                let mut picked = nums
+                    .iter()
+                    .filter_map(|n| options.get(n.checked_sub(1)?))
+                    .map(|o| Value::from(o.value.as_str()));
+                if multi {
+                    let picked: Vec<Value> = picked.collect();
+                    if !picked.is_empty() {
+                        content.insert(field.key.clone(), Value::Array(picked));
+                    }
+                } else if let Some(value) = picked.next() {
+                    content.insert(field.key.clone(), value);
+                }
+                if let Some((c, label)) = other.filter(|_| nums.contains(&(options.len() + 1))) {
+                    let text = ask_line(reader, out, &format!("  {label}: "))?;
+                    if !text.is_empty() {
+                        content.insert(c.key.clone(), Value::from(text));
+                    }
+                }
+            }
+            FieldKind::Bool { .. } => {
+                let answer = ask_line(reader, out, "  yes/no (empty = skip): ")?;
+                match answer.to_ascii_lowercase().as_str() {
+                    "y" | "yes" | "true" | "1" => {
+                        content.insert(field.key.clone(), Value::Bool(true));
+                    }
+                    "n" | "no" | "false" | "0" => {
+                        content.insert(field.key.clone(), Value::Bool(false));
+                    }
+                    _ => {}
+                }
+            }
+            FieldKind::Text { .. } | FieldKind::Number { .. } => {
+                let answer = ask_line(reader, out, "  answer (empty = skip): ")?;
+                let value = match &field.kind {
+                    _ if answer.is_empty() => None,
+                    FieldKind::Number { integer: true, .. } => {
+                        answer.parse::<i64>().ok().map(Value::from)
+                    }
+                    FieldKind::Number { integer: false, .. } => {
+                        answer.parse::<f64>().ok().map(Value::from)
+                    }
+                    _ => Some(Value::from(answer)),
+                };
+                if let Some(value) = value {
+                    content.insert(field.key.clone(), value);
+                }
+            }
+        }
+    }
+    Ok(content)
+}
+
+/// Show `prompt` and read one trimmed line (empty at end of input).
+fn ask_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    prompt: &str,
+) -> std::io::Result<String> {
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line.trim().to_string())
 }
 
 fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
@@ -587,7 +559,7 @@ fn format_worktree_changes(state: worktree::State) -> String {
     }
 }
 
-fn prompt_kept_worktree<R: std::io::BufRead, W: Write>(
+fn prompt_kept_worktree<R: BufRead, W: Write>(
     name: &str,
     key: &str,
     kept: &session::KeptWorktree,
@@ -701,6 +673,80 @@ mod tests {
                 && m == "plan"
                 && images == vec![std::path::PathBuf::from("a.png"), std::path::PathBuf::from("b.jpg")]
         ));
+    }
+
+    #[test]
+    fn answer_questions_collects_each_field_kind_and_skips_blanks() {
+        use agent::acp::{QuestionField, QuestionOption};
+        let field = |key: &str, kind| QuestionField {
+            key: key.into(),
+            title: None,
+            description: None,
+            required: false,
+            kind,
+        };
+        let options = || {
+            ["a", "b"]
+                .map(|v| QuestionOption {
+                    value: v.into(),
+                    label: v.to_uppercase(),
+                    description: None,
+                })
+                .to_vec()
+        };
+        let single = || FieldKind::SingleSelect {
+            options: options(),
+            default: None,
+        };
+        let text = || FieldKind::Text { default: None };
+        let number = |integer| FieldKind::Number {
+            integer,
+            default: None,
+        };
+        let req = ElicitationRequest {
+            session_id: None,
+            message: "setup".into(),
+            fields: vec![
+                field("one", single()),
+                field("other", single()),
+                field("other_custom", text()),
+                field(
+                    "many",
+                    FieldKind::MultiSelect {
+                        options: options(),
+                        default: vec![],
+                    },
+                ),
+                field("many_custom", text()),
+                field("yes", FieldKind::Bool { default: None }),
+                field("int", number(true)),
+                field("float", number(false)),
+                field("bad_int", number(true)),
+                field("text", text()),
+                field("blank", text()),
+                field("out_of_range", single()),
+                field("at_eof", text()),
+            ],
+        };
+        let input = "2\n3\n mine \n1, 2,3\nextra\nYES\n4\n1.5\nx\n hi there \n\n9\n";
+        let mut out = Vec::new();
+        let got = answer_questions(&req, &mut std::io::Cursor::new(input), &mut out).unwrap();
+        assert_eq!(
+            Value::Object(got),
+            serde_json::json!({
+                "one": "b",
+                "other_custom": "mine",
+                "many": ["a", "b"],
+                "many_custom": "extra",
+                "yes": true,
+                "int": 4,
+                "float": 1.5,
+                "text": "hi there",
+            })
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("question: setup"));
+        assert!(out.contains("    3) Other"));
     }
 
     fn init_git_repo() -> tempfile::TempDir {
