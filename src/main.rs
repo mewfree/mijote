@@ -368,7 +368,7 @@ fn ask_line<R: BufRead, W: Write>(
 
 fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -409,6 +409,11 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
     let mut mouse_on = false;
     let mut prev_buf: Option<ratatui::buffer::Buffer> = None;
     let mut prev_links: Vec<ui::ScreenLink> = Vec::new();
+    // Redraw on input, agent messages, or a running spinner; otherwise once a
+    // second, which keeps elapsed times and countdowns current.
+    const IDLE_REDRAW: Duration = Duration::from_secs(1);
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
     let result = (|| -> Result<()> {
         while !app.should_quit {
             if app.mouse != mouse_on {
@@ -421,12 +426,14 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
             }
             while let Ok(msg) = rx.try_recv() {
                 app.handle_msg(msg);
+                dirty = true;
             }
-            app.tick();
+            dirty |= app.tick();
             if app.pending_image_paste {
                 app.pending_image_paste = false;
                 let result = clipboard::read_image();
                 app.handle_clipboard_image(result);
+                dirty = true;
             }
             if app.pending_bell {
                 app.pending_bell = false;
@@ -434,42 +441,48 @@ fn tui(resume: bool, default_mode: Option<String>) -> Result<()> {
                 let _ = out.write_all(b"\x07");
                 let _ = out.flush();
             }
-            let completed = terminal.draw(|f| ui::render(f, &app))?;
-            let links = app.visible_links.borrow().clone();
-            let thumbs = app.visible_thumbs.borrow().clone();
-            let buf_changed = prev_buf.as_ref() != Some(completed.buffer);
-            if buf_changed || prev_links != links {
-                if !links.is_empty() {
-                    let _ = ui::write_osc8_links(
+            if dirty || app.is_animating() || last_draw.elapsed() >= IDLE_REDRAW {
+                dirty = false;
+                last_draw = Instant::now();
+                let completed = terminal.draw(|f| ui::render(f, &app))?;
+                let links = app.visible_links.borrow().clone();
+                let thumbs = app.visible_thumbs.borrow().clone();
+                let buf_changed = prev_buf.as_ref() != Some(completed.buffer);
+                if buf_changed || prev_links != links {
+                    if !links.is_empty() {
+                        let _ = ui::write_osc8_links(
+                            &mut std::io::stdout(),
+                            &links,
+                            completed.buffer,
+                            app.cursor_pos.get(),
+                        );
+                    }
+                    prev_links = links;
+                }
+                if graphics.is_enabled() {
+                    let retained = app.retained_image_ids();
+                    let _ = graphics.sync(
                         &mut std::io::stdout(),
-                        &links,
+                        &thumbs,
+                        |id| app.image_by_id(id),
+                        &retained,
+                        prev_buf.as_ref(),
                         completed.buffer,
                         app.cursor_pos.get(),
                     );
                 }
-                prev_links = links;
-            }
-            if graphics.is_enabled() {
-                let retained = app.retained_image_ids();
-                let _ = graphics.sync(
-                    &mut std::io::stdout(),
-                    &thumbs,
-                    |id| app.image_by_id(id),
-                    &retained,
-                    prev_buf.as_ref(),
-                    completed.buffer,
-                    app.cursor_pos.get(),
-                );
-            }
-            if buf_changed {
-                prev_buf = Some(completed.buffer.clone());
+                if buf_changed {
+                    prev_buf = Some(completed.buffer.clone());
+                }
             }
             if let Some(text) = app.pending_copy.take() {
                 if clipboard::copy(&text).is_err() {
                     app.set_message("copy failed");
+                    dirty = true;
                 }
             }
             if event::poll(Duration::from_millis(50))? {
+                dirty = true;
                 match event::read()? {
                     TermEvent::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                     TermEvent::Paste(text) => app.handle_paste(&text),
