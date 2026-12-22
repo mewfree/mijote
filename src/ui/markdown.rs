@@ -1,10 +1,12 @@
 //! Agent markdown to styled, width-wrapped transcript lines.
 //!
-//! Output carries no outer gutter; the caller prefixes each line. Re-parsed on
-//! every frame like the rest of the transcript, so partial (streaming)
-//! markdown must degrade gracefully, which pulldown-cmark does.
+//! Output carries no outer gutter; the caller prefixes each line. A streaming
+//! message is re-parsed whenever it grows, so partial markdown must degrade
+//! gracefully, which pulldown-cmark does. Finished messages come from `Cache`.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
@@ -28,6 +30,58 @@ pub struct LinkSpan {
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<LinkSpan>,
+}
+
+/// Rendered messages kept between frames, so only text that is new or changed
+/// since the last frame is parsed again.
+#[derive(Default)]
+pub struct Cache {
+    cwd: Option<PathBuf>,
+    /// Width -> source text -> rendering. Nested so lookups can borrow the text.
+    by_width: HashMap<usize, HashMap<String, CacheEntry>>,
+    frame: u64,
+}
+
+struct CacheEntry {
+    rendered: Rc<Rendered>,
+    last_used: u64,
+}
+
+impl Cache {
+    /// Start a frame whose file links are shown relative to `cwd`.
+    pub fn begin_frame(&mut self, cwd: Option<&Path>) {
+        if self.cwd.as_deref() != cwd {
+            self.cwd = cwd.map(Path::to_path_buf);
+            self.by_width.clear();
+        }
+        self.frame += 1;
+    }
+
+    /// Drop renderings the current frame did not use.
+    pub fn end_frame(&mut self) {
+        let frame = self.frame;
+        self.by_width.retain(|_, texts| {
+            texts.retain(|_, e| e.last_used == frame);
+            !texts.is_empty()
+        });
+    }
+
+    pub fn render(&mut self, text: &str, width: usize) -> Rc<Rendered> {
+        let texts = self.by_width.entry(width).or_default();
+        if let Some(entry) = texts.get_mut(text) {
+            entry.last_used = self.frame;
+            return Rc::clone(&entry.rendered);
+        }
+        let rendered = Rc::new(render_with_links(text, width, self.cwd.as_deref()));
+        texts.insert(
+            text.to_string(),
+            CacheEntry {
+                rendered: Rc::clone(&rendered),
+                last_used: self.frame,
+            },
+        );
+        rendered
+    }
 }
 
 #[derive(Clone)]
@@ -636,6 +690,15 @@ impl Layout {
         self.n = 0;
     }
 
+    /// Append to the current line, extending the last span when the style
+    /// matches so a line of plain prose is one span rather than one per word.
+    fn push_text(&mut self, text: &str, style: Style) {
+        match self.cur.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push_str(text),
+            _ => self.cur.push(Span::styled(text.to_string(), style)),
+        }
+    }
+
     fn record_link(&mut self, start_col: usize, end_col: usize, url: &str) {
         if start_col >= end_col {
             return;
@@ -678,7 +741,7 @@ impl Layout {
             } else {
                 Style::new()
             };
-            self.cur.push(Span::styled(" ", space_style));
+            self.push_text(" ", space_style);
             self.n += 1;
             if let Some(u) = space_url {
                 self.record_link(start, self.n, u);
@@ -690,7 +753,7 @@ impl Layout {
             for r in word {
                 let start = self.n;
                 let w = display_width(&r.text);
-                self.cur.push(Span::styled(r.text, r.style));
+                self.push_text(&r.text, r.style);
                 self.n += w;
                 if let Some(url) = &r.url {
                     self.record_link(start, self.n, url);
@@ -706,10 +769,7 @@ impl Layout {
                     self.newline();
                 }
                 let start = self.n;
-                match self.cur.last_mut() {
-                    Some(last) if last.style == r.style => last.content.to_mut().push(ch),
-                    _ => self.cur.push(Span::styled(ch.to_string(), r.style)),
-                }
+                self.push_text(ch.encode_utf8(&mut [0; 4]), r.style);
                 self.n += cw;
                 if let Some(url) = &r.url {
                     self.record_link(start, self.n, url);
@@ -722,6 +782,34 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_reuses_unchanged_text_and_evicts_what_a_frame_skips() {
+        let cached = |c: &Cache| c.by_width.values().map(HashMap::len).sum::<usize>();
+        let mut c = Cache::default();
+        c.begin_frame(None);
+        let first = c.render("**a** [x](file:///repo/f.rs)", 40).lines.as_ptr();
+        c.render("stream", 40);
+        c.end_frame();
+        assert_eq!(cached(&c), 2);
+
+        // Same text is reused as is; a grown message replaces its old version.
+        c.begin_frame(None);
+        let again = c.render("**a** [x](file:///repo/f.rs)", 40).lines.as_ptr();
+        assert_eq!(first, again);
+        c.render("streaming", 40);
+        c.end_frame();
+        assert_eq!(cached(&c), 2);
+
+        // A new width or directory renders afresh.
+        c.begin_frame(Some(Path::new("/repo")));
+        assert_eq!(cached(&c), 0);
+        let text = "**a** [x](file:///repo/f.rs)";
+        let direct = render_with_links(text, 20, Some(Path::new("/repo")));
+        let r = c.render(text, 20);
+        assert_eq!(r.lines, direct.lines);
+        assert_eq!(r.links, direct.links);
+    }
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines

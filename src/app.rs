@@ -754,6 +754,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Plain text of the transcript lines from the last render, for copying.
     pub transcript_text: RefCell<Vec<String>>,
+    /// Rendered agent messages reused between frames.
+    pub markdown_cache: RefCell<ui::markdown::Cache>,
     /// Clickable markdown links currently visible on screen (for OSC 8).
     pub visible_links: RefCell<Vec<ui::ScreenLink>>,
     /// Inline image thumbnail slots currently visible in the prompt box.
@@ -873,6 +875,7 @@ impl App {
             search_current: None,
             selection: None,
             transcript_text: RefCell::new(Vec::new()),
+            markdown_cache: RefCell::default(),
             visible_links: RefCell::new(Vec::new()),
             visible_thumbs: RefCell::new(Vec::new()),
             image_previews: false,

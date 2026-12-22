@@ -18,7 +18,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 mod graphics;
-mod markdown;
+pub mod markdown;
 
 #[cfg(test)]
 pub use graphics::GraphicsMode;
@@ -2190,7 +2190,7 @@ fn render_subagent_block(
     expanded: bool,
     depth: usize,
     width: usize,
-    cwd: Option<&Path>,
+    md: &mut markdown::Cache,
     out: &mut Vec<Line<'static>>,
     links: &mut Vec<markdown::LinkSpan>,
 ) {
@@ -2310,14 +2310,14 @@ fn render_subagent_block(
             }
             Entry::Agent(t) => {
                 let base_line = out.len();
-                let rendered = markdown::render_with_links(t, body_w, cwd);
-                for l in rendered.lines {
+                let rendered = md.render(t, body_w);
+                for l in &rendered.lines {
                     let mut spans = vec![Span::styled(bar.clone(), DIM)];
-                    spans.extend(l.spans);
+                    spans.extend(l.spans.iter().cloned());
                     out.push(Line::from(spans));
                 }
                 let bar_u16 = u16::try_from(bar_w).unwrap_or(u16::MAX);
-                for mut ls in rendered.links {
+                for mut ls in rendered.links.iter().cloned() {
                     ls.line += base_line;
                     ls.start_col = ls.start_col.saturating_add(bar_u16);
                     ls.end_col = ls.end_col.saturating_add(bar_u16);
@@ -2349,7 +2349,7 @@ fn render_subagent_block(
                     true,
                     depth + 1,
                     width,
-                    cwd,
+                    md,
                     out,
                     links,
                 );
@@ -2369,7 +2369,7 @@ fn render_subagent_block(
 
 #[cfg(test)]
 fn transcript_lines(s: &Session, width: usize, show_trace: bool) -> Vec<Line<'static>> {
-    transcript_lines_with_links(s, width, |_| show_trace, None).lines
+    transcript_lines_with_links(s, width, |_| show_trace, &mut markdown::Cache::default()).lines
 }
 
 /// Transcript body for one session, already wrapped to `width` columns, so
@@ -2380,7 +2380,7 @@ fn transcript_lines_with_links(
     s: &Session,
     width: usize,
     is_expanded: impl Fn(usize) -> bool,
-    cwd: Option<&Path>,
+    md: &mut markdown::Cache,
 ) -> TranscriptOutput {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut links: Vec<markdown::LinkSpan> = Vec::new();
@@ -2408,13 +2408,13 @@ fn transcript_lines_with_links(
             }
             Entry::Agent(t) => {
                 let base_line = out.len();
-                let rendered = markdown::render_with_links(t, body, cwd);
-                for l in rendered.lines {
+                let rendered = md.render(t, body);
+                for l in &rendered.lines {
                     let mut spans = vec![Span::raw("    ")];
-                    spans.extend(l.spans);
+                    spans.extend(l.spans.iter().cloned());
                     out.push(Line::from(spans));
                 }
-                for mut ls in rendered.links {
+                for mut ls in rendered.links.iter().cloned() {
                     ls.line += base_line;
                     ls.start_col = ls.start_col.saturating_add(4);
                     ls.end_col = ls.end_col.saturating_add(4);
@@ -2446,7 +2446,7 @@ fn transcript_lines_with_links(
                     is_expanded(i),
                     0,
                     width,
-                    cwd,
+                    md,
                     &mut out,
                     &mut links,
                 );
@@ -2794,6 +2794,8 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         .as_ref()
         .map(|w| w.path.as_path())
         .unwrap_or_else(|| app.cwd());
+    let mut md = app.markdown_cache.borrow_mut();
+    md.begin_frame(Some(cwd));
     let TranscriptOutput {
         mut lines,
         links: link_spans,
@@ -2802,8 +2804,10 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         s,
         inner.width as usize,
         |block_start| app.is_trace_expanded(s.id, block_start),
-        Some(cwd),
+        &mut md,
     );
+    md.end_frame();
+    drop(md);
     *app.trace_toggles.borrow_mut() = toggles;
     lines.extend(activity_line(s));
     let total = lines.len().min(u16::MAX as usize) as u16;
@@ -2814,9 +2818,14 @@ fn render_transcript(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect();
-    f.render_widget(Paragraph::new(lines).scroll((from_top, 0)), inner);
-
+    // Lines are already wrapped, so hand over only the ones on screen.
     let first_line = from_top as usize;
+    let visible: Vec<Line> = lines
+        .drain(first_line..)
+        .take(inner.height as usize)
+        .collect();
+    f.render_widget(Paragraph::new(visible), inner);
+
     let last_line = first_line.saturating_add(inner.height as usize);
     let visible_links: Vec<ScreenLink> = link_spans
         .into_iter()
