@@ -2209,7 +2209,7 @@ mod tests {
 
     #[test]
     fn effort_changes_and_config_sync_update_state_and_record() {
-        use crate::agent::acp::{EffortInfo, ModelInfo};
+        use crate::agent::acp::{ModelInfo, SelectOptionInfo};
         let (mut s, _) = session();
         s.models = ModelState {
             current: Some("opus".into()),
@@ -2228,12 +2228,12 @@ mod tests {
         s.effort = EffortState {
             current: Some("default".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: None,
@@ -2284,23 +2284,23 @@ mod tests {
 
     #[test]
     fn mode_updates_log_persist_and_preserve_legacy_modes() {
-        use crate::agent::acp::SessionModeInfo;
+        use crate::agent::acp::SelectOptionInfo;
 
         let (mut s, _) = session();
         s.modes = SessionModeState {
             current: Some("default".into()),
             available: vec![
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "plan".into(),
                     name: "Plan Mode".into(),
                     description: Some("Read-only planning".into()),
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "bypassPermissions".into(),
                     name: "Auto".into(),
                     description: None,

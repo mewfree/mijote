@@ -5609,7 +5609,7 @@ mod tests {
     #[test]
     fn model_picker_groups_orchestrator_filters_and_cycles_fields() {
         use crate::agent::acp::{
-            EffortInfo, EffortState, ExtraConfigOption, ModelInfo, ModelState, SelectOptionInfo,
+            EffortState, ExtraConfigOption, ModelInfo, ModelState, SelectOptionInfo,
         };
         let (mut app, _) = app_with_session();
         app.sessions[0].models = ModelState {
@@ -5637,17 +5637,17 @@ mod tests {
         app.sessions[0].effort = EffortState {
             current: Some("medium".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "low".into(),
                     name: "Low".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "medium".into(),
                     name: "Medium".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: None,
@@ -5736,7 +5736,7 @@ mod tests {
 
     #[test]
     fn model_picker_left_right_defaults_to_effort_over_variant() {
-        use crate::agent::acp::{EffortInfo, EffortState, ModelInfo, ModelState};
+        use crate::agent::acp::{EffortState, ModelInfo, ModelState, SelectOptionInfo};
         let (mut app, _) = app_with_session();
         app.sessions[0].models = ModelState {
             current: Some("gemini-pro-orchestrator".into()),
@@ -5759,17 +5759,17 @@ mod tests {
         app.sessions[0].effort = EffortState {
             current: Some("medium".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "low".into(),
                     name: "Low".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "medium".into(),
                     name: "Medium".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: None,
@@ -5863,7 +5863,7 @@ mod tests {
 
     #[test]
     fn effort_picker_selects_between_turns() {
-        use crate::agent::acp::{EffortInfo, EffortState};
+        use crate::agent::acp::{EffortState, SelectOptionInfo};
         let (mut app, _) = app_with_session();
         app.handle_key(key(KeyCode::Char(' ')));
         app.handle_key(key(KeyCode::Char('e')));
@@ -5876,17 +5876,17 @@ mod tests {
         app.sessions[0].effort = EffortState {
             current: Some("high".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "medium".into(),
                     name: "Medium".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: Some("Deeper reasoning".into()),
@@ -5913,22 +5913,22 @@ mod tests {
 
     #[test]
     fn slash_effort_is_handled_locally() {
-        use crate::agent::acp::{EffortInfo, EffortState};
+        use crate::agent::acp::{EffortState, SelectOptionInfo};
         let (mut app, _) = app_with_session();
         app.sessions[0].effort = EffortState {
             current: Some("default".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "low".into(),
                     name: "Low".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: None,
@@ -5960,7 +5960,7 @@ mod tests {
 
     #[test]
     fn session_mode_picker_and_shift_tab_cycle_between_turns() {
-        use crate::agent::acp::{SessionModeInfo, SessionModeState};
+        use crate::agent::acp::{SelectOptionInfo, SessionModeState};
         let (mut app, _) = app_with_session();
         // No modes advertised yet -> informative notice.
         app.handle_key(key(KeyCode::Char(' ')));
@@ -5974,17 +5974,17 @@ mod tests {
         app.sessions[0].modes = SessionModeState {
             current: Some("plan".into()),
             available: vec![
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: Some("Ask before edits".into()),
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "plan".into(),
                     name: "Plan Mode".into(),
                     description: Some("Read-only planning".into()),
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "bypassPermissions".into(),
                     name: "Auto".into(),
                     description: None,
@@ -6023,22 +6023,22 @@ mod tests {
 
     #[test]
     fn slash_mode_is_handled_locally() {
-        use crate::agent::acp::{SessionModeInfo, SessionModeState};
+        use crate::agent::acp::{SelectOptionInfo, SessionModeState};
         let (mut app, _) = app_with_session();
         app.sessions[0].modes = SessionModeState {
             current: Some("default".into()),
             available: vec![
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "plan".into(),
                     name: "Plan Mode".into(),
                     description: None,
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "bypassPermissions".into(),
                     name: "Auto".into(),
                     description: None,
