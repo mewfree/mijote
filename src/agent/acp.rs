@@ -629,6 +629,65 @@ impl StopReason {
     }
 }
 
+/// One choice inside an ACP select: an effort level, session mode, or
+/// [`ExtraConfigOption`] value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+impl SelectOptionInfo {
+    /// Parse one `{<id_key>, name, description}` object; `None` without an id.
+    fn parse(item: &Value, id_key: &str) -> Option<Self> {
+        // Kept verbatim: it is echoed back to the agent when selected.
+        let id = item
+            .get(id_key)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(non_empty_str)
+            .map_or_else(|| id.clone(), str::to_string);
+        let description = item
+            .get("description")
+            .and_then(non_empty_str)
+            .map(str::to_string);
+        Some(Self {
+            id,
+            name,
+            description,
+        })
+    }
+}
+
+/// Choices of a `configOptions` select. Values are flat, or grouped as
+/// `{group, options: [...]}`. `None` when the entry has no `options` array.
+fn parse_select_options(opt: &Value) -> Option<Vec<SelectOptionInfo>> {
+    let values = opt.get("options").and_then(Value::as_array)?;
+    Some(
+        values
+            .iter()
+            .flat_map(|v| {
+                v.get("options")
+                    .and_then(Value::as_array)
+                    .map_or(std::slice::from_ref(v), Vec::as_slice)
+            })
+            .filter_map(|item| SelectOptionInfo::parse(item, "value"))
+            .collect(),
+    )
+}
+
+/// Name of the choice with `id`, falling back to the id itself.
+fn display_name(available: &[SelectOptionInfo], id: &str) -> String {
+    available
+        .iter()
+        .find(|o| o.id == id)
+        .map_or_else(|| id.to_string(), |o| o.name.clone())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
@@ -680,19 +739,13 @@ impl ModelState {
                 || (o.get("category").is_none()
                     && o.get("id").and_then(Value::as_str) == Some("model"))
         })?;
-        // Values are flat, or grouped as `{group, options: [...]}`.
-        let mut available = Vec::new();
-        for v in opt.get("options").and_then(Value::as_array)? {
-            let group = v.get("options").and_then(Value::as_array);
-            for m in group.map_or(std::slice::from_ref(v), Vec::as_slice) {
-                let id = str_of(m, "value");
-                let name = m
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| id.clone(), str::to_string);
-                available.push(ModelInfo { id, name });
-            }
-        }
+        let available = parse_select_options(opt)?
+            .into_iter()
+            .map(|o| ModelInfo {
+                id: o.id,
+                name: o.name,
+            })
+            .collect();
         Some(Self {
             current: opt
                 .get("currentValue")
@@ -712,20 +765,13 @@ impl ModelState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffortInfo {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
-}
-
 /// Reasoning / effort levels an agent advertises for the current model via the
 /// ACP `thought_level` config option. Empty `available` means the agent (or
 /// current model) offers no effort selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffortState {
     pub current: Option<String>,
-    pub available: Vec<EffortInfo>,
+    pub available: Vec<SelectOptionInfo>,
     pub config_id: Option<String>,
 }
 
@@ -749,32 +795,7 @@ impl EffortState {
                 })
             })?;
         let config_id = opt.get("id").and_then(non_empty_str)?.to_string();
-        let mut available = Vec::new();
-        for v in opt.get("options").and_then(Value::as_array)? {
-            let group = v.get("options").and_then(Value::as_array);
-            for item in group.map_or(std::slice::from_ref(v), Vec::as_slice) {
-                let id = str_of(item, "value");
-                if id.is_empty() {
-                    continue;
-                }
-                let name = item
-                    .get("name")
-                    .and_then(non_empty_str)
-                    .map_or_else(|| id.clone(), str::to_string);
-                let description = item
-                    .get("description")
-                    .and_then(non_empty_str)
-                    .map(str::to_string);
-                available.push(EffortInfo {
-                    id,
-                    name,
-                    description,
-                });
-            }
-        }
-        if available.is_empty() {
-            return None;
-        }
+        let available = parse_select_options(opt).filter(|a| !a.is_empty())?;
         Some(Self {
             current: opt
                 .get("currentValue")
@@ -787,18 +808,8 @@ impl EffortState {
 
     /// Display name for `id`, falling back to the id itself.
     pub fn display(&self, id: &str) -> String {
-        self.available
-            .iter()
-            .find(|e| e.id == id)
-            .map_or_else(|| id.to_string(), |e| e.name.clone())
+        display_name(&self.available, id)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionModeInfo {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
 }
 
 /// Execution / permission modes an agent advertises for a session (e.g.
@@ -807,7 +818,7 @@ pub struct SessionModeInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionModeState {
     pub current: Option<String>,
-    pub available: Vec<SessionModeInfo>,
+    pub available: Vec<SelectOptionInfo>,
     /// Set when the mode is a session config option (switched with
     /// `session/set_config_option`) rather than the older `modes` field
     /// (switched with `session/set_mode`).
@@ -828,24 +839,8 @@ impl SessionModeState {
                 .map(|ms| {
                     ms.iter()
                         .filter_map(|m| {
-                            let id = m
-                                .get("id")
-                                .or_else(|| m.get("modeId"))
-                                .and_then(non_empty_str)?
-                                .to_string();
-                            let name = m
-                                .get("name")
-                                .and_then(non_empty_str)
-                                .map_or_else(|| id.clone(), str::to_string);
-                            let description = m
-                                .get("description")
-                                .and_then(non_empty_str)
-                                .map(str::to_string);
-                            Some(SessionModeInfo {
-                                id,
-                                name,
-                                description,
-                            })
+                            SelectOptionInfo::parse(m, "id")
+                                .or_else(|| SelectOptionInfo::parse(m, "modeId"))
                         })
                         .collect()
                 })
@@ -869,32 +864,7 @@ impl SessionModeState {
                 })
             })?;
         let config_id = opt.get("id").and_then(non_empty_str)?.to_string();
-        let mut available = Vec::new();
-        for v in opt.get("options").and_then(Value::as_array)? {
-            let group = v.get("options").and_then(Value::as_array);
-            for item in group.map_or(std::slice::from_ref(v), Vec::as_slice) {
-                let id = str_of(item, "value");
-                if id.is_empty() {
-                    continue;
-                }
-                let name = item
-                    .get("name")
-                    .and_then(non_empty_str)
-                    .map_or_else(|| id.clone(), str::to_string);
-                let description = item
-                    .get("description")
-                    .and_then(non_empty_str)
-                    .map(str::to_string);
-                available.push(SessionModeInfo {
-                    id,
-                    name,
-                    description,
-                });
-            }
-        }
-        if available.is_empty() {
-            return None;
-        }
+        let available = parse_select_options(opt).filter(|a| !a.is_empty())?;
         Some(Self {
             current: opt
                 .get("currentValue")
@@ -907,19 +877,8 @@ impl SessionModeState {
 
     /// Display name for `id`, falling back to the id itself.
     pub fn display(&self, id: &str) -> String {
-        self.available
-            .iter()
-            .find(|m| m.id == id)
-            .map_or_else(|| id.to_string(), |m| m.name.clone())
+        display_name(&self.available, id)
     }
-}
-
-/// One choice inside an [`ExtraConfigOption`] select.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectOptionInfo {
-    pub id: String,
-    pub name: String,
-    pub description: Option<String>,
 }
 
 /// Additional `type: "select"` ACP `configOptions` entry beyond `model`,
@@ -959,35 +918,9 @@ impl ExtraConfigOption {
                     continue;
                 }
             }
-            let Some(raw_opts) = opt.get("options").and_then(Value::as_array) else {
+            let Some(available) = parse_select_options(opt).filter(|a| !a.is_empty()) else {
                 continue;
             };
-            let mut available = Vec::new();
-            for v in raw_opts {
-                let group = v.get("options").and_then(Value::as_array);
-                for item in group.map_or(std::slice::from_ref(v), Vec::as_slice) {
-                    let item_id = str_of(item, "value");
-                    if item_id.is_empty() {
-                        continue;
-                    }
-                    let name = item
-                        .get("name")
-                        .and_then(non_empty_str)
-                        .map_or_else(|| item_id.clone(), str::to_string);
-                    let description = item
-                        .get("description")
-                        .and_then(non_empty_str)
-                        .map(str::to_string);
-                    available.push(SelectOptionInfo {
-                        id: item_id,
-                        name,
-                        description,
-                    });
-                }
-            }
-            if available.is_empty() {
-                continue;
-            }
             let name = opt
                 .get("name")
                 .and_then(non_empty_str)
@@ -1614,25 +1547,7 @@ impl AcpClient {
         cwd: &Path,
         meta: Option<Value>,
     ) -> Result<String, AcpError> {
-        let _ = self.poll_updates(|_| {});
-        self.reset_session_state();
-        let mut params = json!({
-            "sessionId": session_id,
-            "cwd": cwd.to_string_lossy(),
-            "mcpServers": [],
-        });
-        if let Some(m) = meta {
-            params["_meta"] = m;
-        }
-        let result = self.call_quiet("session/resume", params)?;
-        self.apply_session_setup_response(&result);
-        let sid = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or(session_id)
-            .to_string();
-        self.active_session_id = Some(sid.clone());
-        Ok(sid)
+        self.reattach_session("session/resume", session_id, cwd, meta)
     }
 
     /// Reload an existing ACP session (requires `agentCapabilities.loadSession`).
@@ -1640,6 +1555,16 @@ impl AcpClient {
     /// config options, commands, and usage.
     pub fn load_session_with_meta(
         &mut self,
+        session_id: &str,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<String, AcpError> {
+        self.reattach_session("session/load", session_id, cwd, meta)
+    }
+
+    fn reattach_session(
+        &mut self,
+        method: &str,
         session_id: &str,
         cwd: &Path,
         meta: Option<Value>,
@@ -1654,7 +1579,7 @@ impl AcpClient {
         if let Some(m) = meta {
             params["_meta"] = m;
         }
-        let result = self.call_quiet("session/load", params)?;
+        let result = self.call_quiet(method, params)?;
         self.apply_session_setup_response(&result);
         let sid = result
             .get("sessionId")
@@ -1725,16 +1650,28 @@ impl AcpClient {
         self.extra_config = ExtraConfigOption::vec_from_config_options(opts);
     }
 
+    /// Send `session/set_config_option`, returning the refreshed `configOptions`
+    /// when the agent includes them in its reply.
+    fn call_set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Option<Value>, AcpError> {
+        let mut result = self.call_quiet(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": config_id, "value": value}),
+        )?;
+        Ok(result.get_mut("configOptions").map(Value::take))
+    }
+
     /// Switch the session's model. Agents that do not support it answer with
     /// an RPC error, which the caller reports.
     pub fn set_model(&mut self, session_id: &str, model_id: &str) -> Result<(), AcpError> {
         match self.models.config_id.clone() {
             Some(config_id) => {
-                let result = self.call_quiet(
-                    "session/set_config_option",
-                    json!({"sessionId": session_id, "configId": config_id, "value": model_id}),
-                )?;
-                if let Some(opts) = result.get("configOptions") {
+                let opts = self.call_set_config_option(session_id, &config_id, model_id)?;
+                if let Some(opts) = &opts {
                     self.sync_config_options(opts, Some(model_id), None, None);
                 } else {
                     self.models.current = Some(model_id.to_string());
@@ -1758,11 +1695,8 @@ impl AcpClient {
                 "agent does not offer effort selection".into(),
             ));
         };
-        let result = self.call_quiet(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": config_id, "value": effort_id}),
-        )?;
-        if let Some(opts) = result.get("configOptions") {
+        let opts = self.call_set_config_option(session_id, &config_id, effort_id)?;
+        if let Some(opts) = &opts {
             self.sync_config_options(opts, None, Some(effort_id), None);
         } else {
             self.effort.current = Some(effort_id.to_string());
@@ -1776,11 +1710,8 @@ impl AcpClient {
     pub fn set_mode(&mut self, session_id: &str, mode_id: &str) -> Result<(), AcpError> {
         match self.modes.config_id.clone() {
             Some(config_id) => {
-                let result = self.call_quiet(
-                    "session/set_config_option",
-                    json!({"sessionId": session_id, "configId": config_id, "value": mode_id}),
-                )?;
-                if let Some(opts) = result.get("configOptions") {
+                let opts = self.call_set_config_option(session_id, &config_id, mode_id)?;
+                if let Some(opts) = &opts {
                     self.sync_config_options(opts, None, None, Some(mode_id));
                 } else {
                     self.modes.current = Some(mode_id.to_string());
@@ -1805,11 +1736,8 @@ impl AcpClient {
         config_id: &str,
         value: &str,
     ) -> Result<(), AcpError> {
-        let result = self.call_quiet(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": config_id, "value": value}),
-        )?;
-        if let Some(opts) = result.get("configOptions") {
+        let opts = self.call_set_config_option(session_id, config_id, value)?;
+        if let Some(opts) = &opts {
             self.sync_config_options(opts, None, None, None);
         } else if let Some(opt) = self.extra_config.iter_mut().find(|o| o.id == config_id) {
             opt.current = Some(value.to_string());

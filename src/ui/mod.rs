@@ -7278,7 +7278,7 @@ mod tests {
 
     #[test]
     fn render_shows_effort_in_header_and_picker_modal() {
-        use crate::agent::acp::{EffortInfo, EffortState, ModelInfo, ModelState};
+        use crate::agent::acp::{EffortState, ModelInfo, ModelState, SelectOptionInfo};
 
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(
@@ -7300,12 +7300,12 @@ mod tests {
         s.effort = EffortState {
             current: Some("high".into()),
             available: vec![
-                EffortInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: None,
                 },
-                EffortInfo {
+                SelectOptionInfo {
                     id: "high".into(),
                     name: "High".into(),
                     description: Some("Deeper reasoning".into()),
@@ -7334,7 +7334,7 @@ mod tests {
 
     #[test]
     fn render_shows_session_mode_in_header_and_picker_modal() {
-        use crate::agent::acp::{SessionModeInfo, SessionModeState};
+        use crate::agent::acp::{SelectOptionInfo, SessionModeState};
 
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(
@@ -7348,12 +7348,12 @@ mod tests {
         s.modes = SessionModeState {
             current: Some("bypassPermissions".into()),
             available: vec![
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "default".into(),
                     name: "Default".into(),
                     description: Some("Ask before edits".into()),
                 },
-                SessionModeInfo {
+                SelectOptionInfo {
                     id: "bypassPermissions".into(),
                     name: "Auto".into(),
                     description: Some("Approve edits automatically".into()),
@@ -7948,7 +7948,7 @@ mod tests {
 
     #[test]
     fn slim_header_omits_idle_and_current_directory_and_never_overlaps() {
-        use crate::agent::acp::{EffortInfo, EffortState, ModelInfo, ModelState};
+        use crate::agent::acp::{EffortState, ModelInfo, ModelState, SelectOptionInfo};
 
         let (tx, _rx) = mpsc::channel();
         let mut app = App::new(
@@ -7970,7 +7970,7 @@ mod tests {
         };
         s.effort = EffortState {
             current: Some("high".into()),
-            available: vec![EffortInfo {
+            available: vec![SelectOptionInfo {
                 id: "high".into(),
                 name: "High".into(),
                 description: None,
