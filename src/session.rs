@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::acp::{
-    AcpClient, AvailableCommand, CacheTtl, CancelHandle, CostInfo, EffortState, ElicitationRequest,
-    ElicitationResponse, Event, ExtraConfigOption, ModelState, PermissionRequest, SessionModeState,
-    SteerHandle, StopReason, SubagentState, SubagentUpdate, TokenUsage, ToolContent, UsageUpdate,
+    AcpClient, AcpError, AvailableCommand, CacheTtl, CancelHandle, CostInfo, EffortState,
+    ElicitationRequest, ElicitationResponse, Event, ExtraConfigOption, ModelState,
+    PermissionRequest, SessionModeState, SteerHandle, StopReason, SubagentState, SubagentUpdate,
+    TokenUsage, ToolContent, UsageUpdate,
 };
 use crate::agent::{install, AgentSpec};
 use crate::files::ImageAttachment;
@@ -398,20 +399,22 @@ pub struct Msg {
     pub body: UiMsg,
 }
 
+/// Model, effort level, and session mode to re-apply once an agent is up
+/// (restored from a record, carried across a reset, or from `--mode`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PreferredConfig {
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+}
+
 enum WorkerCmd {
     Prompt(QueuedPrompt),
     SetModel(String),
     SetEffort(String),
     SetMode(String),
-    SetConfigOption {
-        config_id: String,
-        value: String,
-    },
-    Reset {
-        preferred_model: Option<String>,
-        preferred_effort: Option<String>,
-        preferred_mode: Option<String>,
-    },
+    SetConfigOption { config_id: String, value: String },
+    Reset(PreferredConfig),
     Quit,
 }
 
@@ -443,19 +446,15 @@ pub struct Session {
     pub turn_started: Option<Instant>,
     /// Models the agent advertised; empty until it is ready.
     pub models: ModelState,
-    /// Model to apply once the agent is up (restored from the record).
-    preferred_model: Option<String>,
+    /// Settings to apply once the agent is up.
+    preferred: PreferredConfig,
     /// Effort levels the agent advertised for the current model; empty if unsupported.
     pub effort: EffortState,
-    /// Effort level to apply once the agent is up (restored from the record).
-    preferred_effort: Option<String>,
     /// Execution/permission modes the agent advertised; empty if unsupported.
     pub modes: SessionModeState,
     /// Additional select config options advertised beyond model/thought_level/mode
     /// (e.g. future planner/executor options).
     pub extra_config: Vec<ExtraConfigOption>,
-    /// Session mode to apply once the agent is up (from `--mode` or restored record).
-    preferred_mode: Option<String>,
     /// Slash commands advertised by the agent (`available_commands_update`).
     pub commands: Vec<AvailableCommand>,
     /// Live context window, cost, and token usage reported by the agent.
@@ -522,9 +521,11 @@ impl Session {
         s.origin_cwd = cwd;
         s.worktree = worktree;
         s.refresh_worktree_state();
-        s.preferred_model = model;
-        s.preferred_effort = effort;
-        s.preferred_mode = mode;
+        s.preferred = PreferredConfig {
+            model,
+            effort,
+            mode,
+        };
         s.ui_tx = Some(ui_tx);
         s.status = Status::Dormant;
         s.wake();
@@ -568,9 +569,11 @@ impl Session {
         s.worktree = worktree;
         s.refresh_worktree_state();
         s.pr = rec.pr;
-        s.preferred_model = rec.model;
-        s.preferred_effort = rec.effort;
-        s.preferred_mode = rec.mode;
+        s.preferred = PreferredConfig {
+            model: rec.model,
+            effort: rec.effort,
+            mode: rec.mode,
+        };
         s.acp_session_id = rec.session_id;
         s.restored_from_disk = true;
         s.ui_tx = Some(ui_tx);
@@ -593,30 +596,14 @@ impl Session {
         let spec = self.spec;
         let worker_dir = self.dir.clone();
         let resume_session_id = self.acp_session_id.clone();
-        let preferred_model = self
-            .models
-            .current
-            .clone()
-            .or_else(|| self.preferred_model.clone());
-        let preferred_effort = self
-            .effort
-            .current
-            .clone()
-            .or_else(|| self.preferred_effort.clone());
-        let preferred_mode = self
-            .modes
-            .current
-            .clone()
-            .or_else(|| self.preferred_mode.clone());
+        let preferred = self.effective_config();
         let handle = thread::spawn(move || {
             worker(
                 id,
                 spec,
                 worker_dir,
                 resume_session_id,
-                preferred_model,
-                preferred_effort,
-                preferred_mode,
+                preferred,
                 ui_tx,
                 cmd_rx,
                 perm_rx,
@@ -660,12 +647,10 @@ impl Session {
             pr: None,
             turn_started: None,
             models: ModelState::default(),
-            preferred_model: None,
+            preferred: PreferredConfig::default(),
             effort: EffortState::default(),
-            preferred_effort: None,
             modes: SessionModeState::default(),
             extra_config: Vec::new(),
-            preferred_mode: None,
             commands: Vec::new(),
             usage: SessionUsage::default(),
             acp_session_id: None,
@@ -799,32 +784,33 @@ impl Session {
         } else {
             self.origin_cwd.clone()
         };
+        let config = self.effective_config();
         Record {
             agent: self.spec.id.to_string(),
             cwd,
             worktree: self.worktree.clone(),
             entries: self.entries.clone(),
-            model: self
-                .models
-                .current
-                .clone()
-                .or_else(|| self.preferred_model.clone()),
-            effort: self
-                .effort
-                .current
-                .clone()
-                .or_else(|| self.preferred_effort.clone()),
-            mode: self
-                .modes
-                .current
-                .clone()
-                .or_else(|| self.preferred_mode.clone()),
+            model: config.model,
+            effort: config.effort,
+            mode: config.mode,
             label: self.label.clone(),
             session_id: self.acp_session_id.clone(),
             task: self.task.clone(),
             closed,
             updated_at: Some(store::now_millis()),
             pr: self.pr.clone(),
+        }
+    }
+
+    /// Settings in use, falling back to those still waiting to be applied.
+    fn effective_config(&self) -> PreferredConfig {
+        let or = |current: &Option<String>, preferred: &Option<String>| {
+            current.as_ref().or(preferred.as_ref()).cloned()
+        };
+        PreferredConfig {
+            model: or(&self.models.current, &self.preferred.model),
+            effort: or(&self.effort.current, &self.preferred.effort),
+            mode: or(&self.modes.current, &self.preferred.mode),
         }
     }
 
@@ -960,6 +946,17 @@ impl Session {
         self.send_prompt_inner(prompt, true);
     }
 
+    fn note_omitted_images(&mut self, omitted: usize) {
+        if omitted == 0 {
+            return;
+        }
+        let noun = if omitted == 1 { "image" } else { "images" };
+        self.entries.push(Entry::Notice(format!(
+            "{} does not support image attachments; omitted {omitted} clipboard {noun}",
+            self.spec.name
+        )));
+    }
+
     fn send_prompt_inner(&mut self, prompt: QueuedPrompt, echo_user: bool) {
         if echo_user {
             self.entries.push(Entry::User(prompt.text.clone()));
@@ -970,13 +967,7 @@ impl Session {
                 .iter()
                 .filter(|(_, img)| img.uri.is_none())
                 .count();
-            if omitted > 0 {
-                let noun = if omitted == 1 { "image" } else { "images" };
-                self.entries.push(Entry::Notice(format!(
-                    "{} does not support image attachments; omitted {omitted} clipboard {noun}",
-                    self.spec.name
-                )));
-            }
+            self.note_omitted_images(omitted);
         }
         self.status = Status::Running;
         self.attention = false;
@@ -1046,13 +1037,7 @@ impl Session {
                 );
                 if steer.steer(prompt.text.clone(), blocks).is_ok() {
                     self.entries.push(Entry::User(prompt.text.clone()));
-                    if omitted > 0 {
-                        let noun = if omitted == 1 { "image" } else { "images" };
-                        self.entries.push(Entry::Notice(format!(
-                            "{} does not support image attachments; omitted {omitted} clipboard {noun}",
-                            self.spec.name
-                        )));
-                    }
+                    self.note_omitted_images(omitted);
                     self.pending_steers.push_back(prompt);
                     self.attention = false;
                     return SubmitOutcome::Steered;
@@ -1103,21 +1088,7 @@ impl Session {
         if !matches!(self.status, Status::Idle | Status::Dormant | Status::Failed) {
             return false;
         }
-        let preferred_model = self
-            .models
-            .current
-            .clone()
-            .or_else(|| self.preferred_model.clone());
-        let preferred_effort = self
-            .effort
-            .current
-            .clone()
-            .or_else(|| self.preferred_effort.clone());
-        let preferred_mode = self
-            .modes
-            .current
-            .clone()
-            .or_else(|| self.preferred_mode.clone());
+        let preferred = self.effective_config();
 
         self.entries.clear();
         self.attention = false;
@@ -1131,45 +1102,25 @@ impl Session {
         self.interrupt_for_next = false;
         self.steer_fallback.clear();
         self.pending_steers.clear();
-        self.preferred_model = preferred_model.clone();
-        self.preferred_effort = preferred_effort.clone();
-        self.preferred_mode = preferred_mode.clone();
+        self.preferred = preferred.clone();
 
         match self.status {
             Status::Idle => {
                 if self.thread.is_some() {
                     self.cancel = None;
                     self.steer = None;
-                    if self
-                        .cmd_tx
-                        .send(WorkerCmd::Reset {
-                            preferred_model,
-                            preferred_effort,
-                            preferred_mode,
-                        })
-                        .is_ok()
-                    {
+                    if self.cmd_tx.send(WorkerCmd::Reset(preferred)).is_ok() {
                         self.status = Status::Starting;
                         self.awaiting_reset = true;
                     } else {
-                        self.thread = None;
-                        self.models = ModelState::default();
-                        self.effort = EffortState::default();
-                        self.modes = SessionModeState::default();
-                        self.status = Status::Dormant;
-                        self.awaiting_reset = false;
+                        self.become_dormant();
                     }
                 }
             }
             Status::Dormant | Status::Failed => {
                 self.cancel = None;
                 self.steer = None;
-                self.thread = None;
-                self.models = ModelState::default();
-                self.effort = EffortState::default();
-                self.modes = SessionModeState::default();
-                self.status = Status::Dormant;
-                self.awaiting_reset = false;
+                self.become_dormant();
             }
             Status::Starting
             | Status::Running
@@ -1177,6 +1128,16 @@ impl Session {
             | Status::AwaitingQuestion => return false,
         }
         true
+    }
+
+    /// Forget the worker and what it advertised, until the next `wake()`.
+    fn become_dormant(&mut self) {
+        self.thread = None;
+        self.models = ModelState::default();
+        self.effort = EffortState::default();
+        self.modes = SessionModeState::default();
+        self.status = Status::Dormant;
+        self.awaiting_reset = false;
     }
 
     fn dispatch_next(&mut self, auto_drain: bool) {
@@ -1304,12 +1265,10 @@ impl Session {
                 self.supports_image = info.supports_image;
                 self.status = Status::Idle;
                 self.models = info.models;
-                self.preferred_model = None;
+                self.preferred = PreferredConfig::default();
                 self.effort = info.effort;
-                self.preferred_effort = None;
                 self.modes = info.modes;
                 self.extra_config = info.extra_config;
-                self.preferred_mode = None;
                 self.commands = info.commands;
                 if let Some(u) = info.usage {
                     self.usage.apply_update(u);
@@ -1694,53 +1653,36 @@ pub(crate) fn open_or_resume_session(
     resume_session_id: Option<&str>,
     session_meta: Option<serde_json::Value>,
 ) -> Result<(String, ResumeOutcome), String> {
-    if let Some(want_sid) = resume_session_id {
-        if client.supports_resume_session() {
-            match client.resume_session_with_meta(want_sid, cwd, session_meta.clone()) {
-                Ok(sid) => return Ok((sid, ResumeOutcome::Resumed)),
-                Err(e) => {
-                    let sid = client
-                        .new_session_with_meta(cwd, session_meta)
-                        .map_err(|ne| ne.to_string())?;
-                    return Ok((
-                        sid,
-                        ResumeOutcome::Fallback(format!(
-                            "could not resume previous session ({e}); started a fresh agent"
-                        )),
-                    ));
-                }
-            }
-        }
-        if client.supports_load_session() {
-            match client.load_session_with_meta(want_sid, cwd, session_meta.clone()) {
-                Ok(sid) => return Ok((sid, ResumeOutcome::Resumed)),
-                Err(e) => {
-                    let sid = client
-                        .new_session_with_meta(cwd, session_meta)
-                        .map_err(|ne| ne.to_string())?;
-                    return Ok((
-                        sid,
-                        ResumeOutcome::Fallback(format!(
-                            "could not load previous session ({e}); started a fresh agent"
-                        )),
-                    ));
-                }
-            }
-        }
-        let sid = client
-            .new_session_with_meta(cwd, session_meta)
-            .map_err(|e| e.to_string())?;
-        return Ok((
-            sid,
-            ResumeOutcome::Fallback(format!(
+    let outcome = 'outcome: {
+        let Some(want_sid) = resume_session_id else {
+            break 'outcome ResumeOutcome::Fresh;
+        };
+        let (verb, attempt) = if client.supports_resume_session() {
+            (
+                "resume",
+                client.resume_session_with_meta(want_sid, cwd, session_meta.clone()),
+            )
+        } else if client.supports_load_session() {
+            (
+                "load",
+                client.load_session_with_meta(want_sid, cwd, session_meta.clone()),
+            )
+        } else {
+            break 'outcome ResumeOutcome::Fallback(format!(
                 "{spec_name} does not support session resume; started a fresh agent"
+            ));
+        };
+        match attempt {
+            Ok(sid) => return Ok((sid, ResumeOutcome::Resumed)),
+            Err(e) => ResumeOutcome::Fallback(format!(
+                "could not {verb} previous session ({e}); started a fresh agent"
             )),
-        ));
-    }
+        }
+    };
     let sid = client
         .new_session_with_meta(cwd, session_meta)
         .map_err(|e| e.to_string())?;
-    Ok((sid, ResumeOutcome::Fresh))
+    Ok((sid, outcome))
 }
 
 fn session_meta_for(spec: &AgentSpec) -> Option<serde_json::Value> {
@@ -1756,28 +1698,22 @@ fn session_meta_for(spec: &AgentSpec) -> Option<serde_json::Value> {
     })
 }
 
-fn apply_preferred_config(
-    client: &mut AcpClient,
-    sid: &str,
-    preferred_model: Option<String>,
-    preferred_effort: Option<String>,
-    preferred_mode: Option<String>,
-) {
+fn apply_preferred_config(client: &mut AcpClient, sid: &str, preferred: PreferredConfig) {
     // Re-apply a restored model first (changing models may update available
     // effort levels), then re-apply any restored effort level and mode.
-    if let Some(want) = preferred_model {
+    if let Some(want) = preferred.model {
         let m = client.models();
         if m.current.as_deref() != Some(&want) && m.available.iter().any(|a| a.id == want) {
             let _ = client.set_model(sid, &want);
         }
     }
-    if let Some(want) = preferred_effort {
+    if let Some(want) = preferred.effort {
         let e = client.effort();
         if e.current.as_deref() != Some(&want) && e.available.iter().any(|a| a.id == want) {
             let _ = client.set_effort(sid, &want);
         }
     }
-    if let Some(want) = preferred_mode {
+    if let Some(want) = preferred.mode {
         let m = client.modes();
         if let Some(chosen) = m
             .available
@@ -1810,15 +1746,54 @@ fn build_ready_info(client: &AcpClient, sid: &str, resume_outcome: ResumeOutcome
     }
 }
 
+/// Snapshot of the client's select options after one of them changed. `models`
+/// is only included when the change may have affected it.
+fn config_options_event(client: &AcpClient, include_models: bool) -> Event {
+    let effort = client.effort();
+    let modes = client.modes();
+    Event::ConfigOptionsUpdated {
+        models: include_models.then(|| client.models().clone()),
+        effort: (!effort.available.is_empty()).then(|| effort.clone()),
+        modes: (!modes.available.is_empty() && modes.config_id.is_some()).then(|| modes.clone()),
+        extra: client.extra_config().to_vec(),
+    }
+}
+
+/// Run one settings change and report its event, plus any slash commands or
+/// usage the agent updated while handling it.
+fn change_config(
+    client: &mut AcpClient,
+    send: &impl Fn(UiMsg),
+    failed: fn(String) -> UiMsg,
+    change: impl FnOnce(&mut AcpClient) -> Result<Event, AcpError>,
+) {
+    let prev_cmds = client.commands().to_vec();
+    let prev_usage = client.usage().cloned();
+    match change(client) {
+        Ok(event) => {
+            send(UiMsg::Event(event));
+            if client.commands() != prev_cmds.as_slice() {
+                send(UiMsg::Event(Event::AvailableCommands(
+                    client.commands().to_vec(),
+                )));
+            }
+            if client.usage() != prev_usage.as_ref() {
+                if let Some(u) = client.usage().cloned() {
+                    send(UiMsg::Event(Event::UsageUpdated(u)));
+                }
+            }
+        }
+        Err(e) => send(failed(e.to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     id: usize,
     spec: &'static AgentSpec,
     cwd: PathBuf,
     resume_session_id: Option<String>,
-    preferred_model: Option<String>,
-    preferred_effort: Option<String>,
-    preferred_mode: Option<String>,
+    preferred: PreferredConfig,
     ui_tx: Sender<Msg>,
     cmd_rx: Receiver<WorkerCmd>,
     perm_rx: Receiver<Option<String>>,
@@ -1840,13 +1815,7 @@ fn worker(
             resume_session_id.as_deref(),
             session_meta.clone(),
         )?;
-        apply_preferred_config(
-            &mut client,
-            &sid,
-            preferred_model,
-            preferred_effort,
-            preferred_mode,
-        );
+        apply_preferred_config(&mut client, &sid, preferred);
         send(UiMsg::Ready(Box::new(build_ready_info(
             &client,
             &sid,
@@ -1861,11 +1830,7 @@ fn worker(
             };
             let prompt = match cmd {
                 WorkerCmd::Prompt(prompt) => prompt,
-                WorkerCmd::Reset {
-                    preferred_model,
-                    preferred_effort,
-                    preferred_mode,
-                } => {
+                WorkerCmd::Reset(preferred) => {
                     sid = match client.new_session_with_meta(&cwd, session_meta.clone()) {
                         Ok(new_sid) => new_sid,
                         Err(_) => {
@@ -1882,13 +1847,7 @@ fn worker(
                             new_sid
                         }
                     };
-                    apply_preferred_config(
-                        &mut client,
-                        &sid,
-                        preferred_model,
-                        preferred_effort,
-                        preferred_mode,
-                    );
+                    apply_preferred_config(&mut client, &sid, preferred);
                     send(UiMsg::Ready(Box::new(build_ready_info(
                         &client,
                         &sid,
@@ -1897,132 +1856,42 @@ fn worker(
                     continue;
                 }
                 WorkerCmd::SetModel(id) => {
-                    let prev_cmds = client.commands().to_vec();
-                    let prev_usage = client.usage().cloned();
-                    match client.set_model(&sid, &id) {
-                        Ok(()) => {
-                            let effort = (!client.effort().available.is_empty())
-                                .then(|| client.effort().clone());
-                            let modes = (!client.modes().available.is_empty()
-                                && client.modes().config_id.is_some())
-                            .then(|| client.modes().clone());
-                            send(UiMsg::Event(Event::ConfigOptionsUpdated {
-                                models: Some(client.models().clone()),
-                                effort,
-                                modes,
-                                extra: client.extra_config().to_vec(),
-                            }));
-                            if client.commands() != prev_cmds.as_slice() {
-                                send(UiMsg::Event(Event::AvailableCommands(
-                                    client.commands().to_vec(),
-                                )));
-                            }
-                            if client.usage() != prev_usage.as_ref() {
-                                if let Some(u) = client.usage().cloned() {
-                                    send(UiMsg::Event(Event::UsageUpdated(u)));
-                                }
-                            }
-                        }
-                        Err(e) => send(UiMsg::ModelFailed(e.to_string())),
-                    }
+                    change_config(&mut client, &send, UiMsg::ModelFailed, |c| {
+                        c.set_model(&sid, &id)?;
+                        Ok(config_options_event(c, true))
+                    });
                     continue;
                 }
                 WorkerCmd::SetEffort(id) => {
-                    let prev_cmds = client.commands().to_vec();
-                    let prev_usage = client.usage().cloned();
-                    match client.set_effort(&sid, &id) {
-                        Ok(()) => {
-                            if client.effort().available.is_empty() {
-                                send(UiMsg::Event(Event::EffortChanged(id)));
-                            } else {
-                                let modes = (!client.modes().available.is_empty()
-                                    && client.modes().config_id.is_some())
-                                .then(|| client.modes().clone());
-                                send(UiMsg::Event(Event::ConfigOptionsUpdated {
-                                    models: None,
-                                    effort: Some(client.effort().clone()),
-                                    modes,
-                                    extra: client.extra_config().to_vec(),
-                                }));
-                            }
-                            if client.commands() != prev_cmds.as_slice() {
-                                send(UiMsg::Event(Event::AvailableCommands(
-                                    client.commands().to_vec(),
-                                )));
-                            }
-                            if client.usage() != prev_usage.as_ref() {
-                                if let Some(u) = client.usage().cloned() {
-                                    send(UiMsg::Event(Event::UsageUpdated(u)));
-                                }
-                            }
-                        }
-                        Err(e) => send(UiMsg::EffortFailed(e.to_string())),
-                    }
+                    change_config(&mut client, &send, UiMsg::EffortFailed, |c| {
+                        c.set_effort(&sid, &id)?;
+                        Ok(if c.effort().available.is_empty() {
+                            Event::EffortChanged(id)
+                        } else {
+                            config_options_event(c, false)
+                        })
+                    });
                     continue;
                 }
                 WorkerCmd::SetMode(id) => {
-                    let prev_cmds = client.commands().to_vec();
-                    let prev_usage = client.usage().cloned();
-                    match client.set_mode(&sid, &id) {
-                        Ok(()) => {
-                            if client.modes().config_id.is_some()
-                                && !client.modes().available.is_empty()
-                            {
-                                let effort = (!client.effort().available.is_empty())
-                                    .then(|| client.effort().clone());
-                                send(UiMsg::Event(Event::ConfigOptionsUpdated {
-                                    models: None,
-                                    effort,
-                                    modes: Some(client.modes().clone()),
-                                    extra: client.extra_config().to_vec(),
-                                }));
+                    change_config(&mut client, &send, UiMsg::ModeFailed, |c| {
+                        c.set_mode(&sid, &id)?;
+                        let modes = c.modes();
+                        Ok(
+                            if modes.config_id.is_some() && !modes.available.is_empty() {
+                                config_options_event(c, false)
                             } else {
-                                send(UiMsg::Event(Event::ModeChanged(id)));
-                            }
-                            if client.commands() != prev_cmds.as_slice() {
-                                send(UiMsg::Event(Event::AvailableCommands(
-                                    client.commands().to_vec(),
-                                )));
-                            }
-                            if client.usage() != prev_usage.as_ref() {
-                                if let Some(u) = client.usage().cloned() {
-                                    send(UiMsg::Event(Event::UsageUpdated(u)));
-                                }
-                            }
-                        }
-                        Err(e) => send(UiMsg::ModeFailed(e.to_string())),
-                    }
+                                Event::ModeChanged(id)
+                            },
+                        )
+                    });
                     continue;
                 }
                 WorkerCmd::SetConfigOption { config_id, value } => {
-                    let prev_cmds = client.commands().to_vec();
-                    let prev_usage = client.usage().cloned();
-                    match client.set_config_option(&sid, &config_id, &value) {
-                        Ok(()) => {
-                            let effort = (!client.effort().available.is_empty())
-                                .then(|| client.effort().clone());
-                            let modes = (!client.modes().available.is_empty()
-                                && client.modes().config_id.is_some())
-                            .then(|| client.modes().clone());
-                            send(UiMsg::Event(Event::ConfigOptionsUpdated {
-                                models: Some(client.models().clone()),
-                                effort,
-                                modes,
-                                extra: client.extra_config().to_vec(),
-                            }));
-                            if client.commands() != prev_cmds.as_slice() {
-                                send(UiMsg::Event(Event::AvailableCommands(
-                                    client.commands().to_vec(),
-                                )));
-                            }
-                            if client.usage() != prev_usage.as_ref() {
-                                if let Some(u) = client.usage().cloned() {
-                                    send(UiMsg::Event(Event::UsageUpdated(u)));
-                                }
-                            }
-                        }
-                        Err(e) => send(UiMsg::ModelFailed(e.to_string())),
-                    }
+                    change_config(&mut client, &send, UiMsg::ModelFailed, |c| {
+                        c.set_config_option(&sid, &config_id, &value)?;
+                        Ok(config_options_event(c, true))
+                    });
                     continue;
                 }
                 WorkerCmd::Quit => break,
@@ -3109,14 +2978,10 @@ for line in sys.stdin:
         assert_eq!(s.label.as_deref(), Some("oauth"));
         assert_eq!(s.task.as_deref(), Some("auth"));
         match cmd_rx.try_recv().unwrap() {
-            WorkerCmd::Reset {
-                preferred_model,
-                preferred_effort,
-                preferred_mode,
-            } => {
-                assert_eq!(preferred_model.as_deref(), Some("opus"));
-                assert_eq!(preferred_effort.as_deref(), Some("high"));
-                assert_eq!(preferred_mode.as_deref(), Some("plan"));
+            WorkerCmd::Reset(preferred) => {
+                assert_eq!(preferred.model.as_deref(), Some("opus"));
+                assert_eq!(preferred.effort.as_deref(), Some("high"));
+                assert_eq!(preferred.mode.as_deref(), Some("plan"));
             }
             _ => panic!("expected WorkerCmd::Reset"),
         }
@@ -3156,7 +3021,7 @@ for line in sys.stdin:
         // Failed session clears cleanly back to Dormant while preserving preferences.
         s.status = Status::Failed;
         s.entries.push(Entry::Notice("error: boom".into()));
-        s.preferred_model = Some("opus".into());
+        s.preferred.model = Some("opus".into());
         assert!(!s.has_conversation());
         assert!(s.reset());
         assert_eq!(s.status, Status::Dormant);
