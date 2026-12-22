@@ -6,8 +6,10 @@
 //! record reconnects to the saved ACP `session_id`; otherwise a fresh agent is
 //! started behind the saved transcript.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,15 @@ pub const HISTORY_LIMIT: usize = 500;
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+    /// Parsed records by key, so listing sessions only reads changed files.
+    cache: Arc<Mutex<HashMap<String, CachedRecord>>>,
+}
+
+#[derive(Debug)]
+struct CachedRecord {
+    modified: SystemTime,
+    len: u64,
+    record: Arc<Record>,
 }
 
 /// A fresh, sortable record key: `<unix millis>-<agent>`.
@@ -224,7 +235,14 @@ fn unix_millis() -> u128 {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            cache: Arc::default(),
+        }
+    }
+
+    fn cache(&self) -> MutexGuard<'_, HashMap<String, CachedRecord>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -249,7 +267,10 @@ impl Store {
 
     /// Write one session record.
     pub fn save(&self, key: &str, record: &Record) -> std::io::Result<()> {
-        write_atomic(&self.path(key), &serde_json::to_vec_pretty(record)?)
+        let result = write_atomic(&self.path(key), &serde_json::to_vec_pretty(record)?);
+        // Two saves can share a timestamp and length, so never trust those here.
+        self.cache().remove(key);
+        result
     }
 
     pub fn remove(&self, key: &str) {
@@ -366,7 +387,7 @@ impl Store {
     /// Valid session records saved for `cwd` (both open and closed), sorted
     /// newest first by last-updated timestamp. Unreadable or corrupt files are
     /// skipped rather than blocking startup.
-    pub fn load(&self, cwd: &Path) -> Vec<(String, Record)> {
+    pub fn load(&self, cwd: &Path) -> Vec<(String, Arc<Record>)> {
         self.load_all()
             .into_iter()
             .filter(|(_, record)| record.cwd == cwd)
@@ -375,12 +396,39 @@ impl Store {
 
     /// All valid session records across every directory (both open and closed),
     /// sorted newest first by last-updated timestamp.
-    pub fn load_all(&self) -> Vec<(String, Record)> {
-        let mut out: Vec<(String, Record)> = self
-            .record_files()
-            .into_iter()
-            .filter_map(|(key, path)| Some((key, read_record(&path)?)))
+    pub fn load_all(&self) -> Vec<(String, Arc<Record>)> {
+        let mut cache = self.cache();
+        let mut fresh = HashMap::new();
+        for (key, path) in self.record_files() {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let (len, modified) = (meta.len(), meta.modified().unwrap_or(UNIX_EPOCH));
+            let cached = cache
+                .remove(&key)
+                .filter(|c| c.len == len && c.modified == modified);
+            let Some(record) = cached
+                .map(|c| c.record)
+                .or_else(|| read_record(&path).map(Arc::new))
+            else {
+                continue;
+            };
+            fresh.insert(
+                key,
+                CachedRecord {
+                    modified,
+                    len,
+                    record,
+                },
+            );
+        }
+        // Replacing the map also forgets records whose files are gone.
+        *cache = fresh;
+        let mut out: Vec<(String, Arc<Record>)> = cache
+            .iter()
+            .map(|(key, c)| (key.clone(), Arc::clone(&c.record)))
             .collect();
+        drop(cache);
         out.sort_by(|a, b| {
             let ta = a.1.effective_updated_at(&a.0);
             let tb = b.1.effective_updated_at(&b.0);
@@ -393,6 +441,33 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_all_reuses_unchanged_records_and_sees_every_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        store.save("1-claude", &record("/a")).unwrap();
+        store.save("2-claude", &record("/b")).unwrap();
+        let find = |key: &str| {
+            let all = store.load_all();
+            all.into_iter().find(|(k, _)| k == key).map(|(_, r)| r)
+        };
+        let first = find("1-claude").unwrap();
+        assert!(Arc::ptr_eq(&first, &find("1-claude").unwrap()));
+
+        // Our own save, even with an identical length, is picked up.
+        store.save("1-claude", &record("/c")).unwrap();
+        assert_eq!(find("1-claude").unwrap().cwd, Path::new("/c"));
+
+        // So are another process's write, corruption, and removal.
+        let other = Store::new(dir.path().to_path_buf());
+        other.save("2-claude", &record("/longer")).unwrap();
+        assert_eq!(find("2-claude").unwrap().cwd, Path::new("/longer"));
+        std::fs::write(dir.path().join("2-claude.json"), "{").unwrap();
+        assert!(find("2-claude").is_none());
+        store.remove("1-claude");
+        assert!(store.load_all().is_empty());
+    }
 
     fn record(cwd: &str) -> Record {
         Record {
