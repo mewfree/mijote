@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -19,7 +20,7 @@ use crate::files::{self, FileMatch, ImageAttachment};
 use crate::git_status::{BranchStatus, BranchTarget, PrInfo, StatusPoller, GH_POLL_INTERVAL};
 use crate::selection::Selection;
 use crate::session::{Entry, Msg, QueuedPrompt, Session, Status, SubmitOutcome, UiMsg};
-use crate::store::{Store, UiPrefs};
+use crate::store::{Record, Store, UiPrefs};
 use crate::ui::{self, Region};
 use crate::worktree::Worktree;
 
@@ -83,11 +84,22 @@ pub struct SidebarHit {
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub key: String,
-    pub record: crate::store::Record,
+    pub record: Arc<Record>,
     /// True when this record is already open in `App::sessions`.
     pub is_open: bool,
     /// Short one-line preview extracted from the transcript.
     pub preview: String,
+}
+
+impl HistoryEntry {
+    fn new(key: String, record: Arc<Record>, is_open: bool) -> Self {
+        Self {
+            preview: record_preview(&record.entries),
+            key,
+            record,
+            is_open,
+        }
+    }
 }
 
 /// How long a fetched account quota snapshot stays fresh before `/usage`
@@ -1134,7 +1146,7 @@ impl App {
             spec,
             self.cwd.clone(),
             worktree,
-            rec,
+            Arc::unwrap_or_clone(rec),
             self.ui_tx.clone(),
         );
         if let Some(note) = missing_wt_note {
@@ -4377,7 +4389,7 @@ impl App {
                 } else {
                     if let Some(item) = self.sidebar_recent.iter_mut().find(|i| i.key == key) {
                         if item.record.pr.as_ref() != Some(pr) {
-                            item.record.pr = Some(pr.clone());
+                            Arc::make_mut(&mut item.record).pr = Some(pr.clone());
                             self.store.update_pr(&key, pr);
                         }
                     }
@@ -4438,15 +4450,7 @@ impl App {
             .load_all()
             .into_iter()
             .filter(|(key, _)| !open_keys.contains(key.as_str()))
-            .map(|(key, record)| {
-                let preview = record_preview(&record.entries);
-                HistoryEntry {
-                    key,
-                    record,
-                    is_open: false,
-                    preview,
-                }
-            })
+            .map(|(key, record)| HistoryEntry::new(key, record, false))
             .collect();
         self.clamp_sidebar_cursor();
     }
@@ -4719,13 +4723,7 @@ impl App {
             .into_iter()
             .map(|(key, record)| {
                 let is_open = open_keys.contains(key.as_str());
-                let preview = record_preview(&record.entries);
-                HistoryEntry {
-                    key,
-                    record,
-                    is_open,
-                    preview,
-                }
+                HistoryEntry::new(key, record, is_open)
             })
             .collect();
         if reset_scope {
@@ -4928,7 +4926,7 @@ impl App {
         self.reopen_record(k, rec);
     }
 
-    fn reopen_record(&mut self, key: String, record: crate::store::Record) {
+    fn reopen_record(&mut self, key: String, record: Arc<Record>) {
         if self.switch_to_open(&key) {
             return;
         }
@@ -4968,7 +4966,7 @@ impl App {
             spec,
             self.cwd.clone(),
             worktree,
-            record,
+            Arc::unwrap_or_clone(record),
             self.ui_tx.clone(),
         );
         for note in notices {
