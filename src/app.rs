@@ -954,14 +954,18 @@ impl App {
 
     /// Periodic housekeeping called from the event loop (expires old notices,
     /// reveals the delayed leader which-key popup, and drains git/PR status updates).
-    pub fn tick(&mut self) {
+    /// Returns whether anything visible changed.
+    pub fn tick(&mut self) -> bool {
         let now = Instant::now();
+        let mut changed = false;
         if self.notice.as_ref().is_some_and(|n| now >= n.expires_at) {
             self.notice = None;
+            changed = true;
         }
         if self.leader && self.leader_due.is_some_and(|due| now >= due) {
             self.leader_due = None;
             self.leader_hint = true;
+            changed = true;
         }
         if let Some(snap) = self
             .status_poller
@@ -969,12 +973,14 @@ impl App {
             .and_then(StatusPoller::try_recv_latest)
         {
             self.apply_branch_statuses(snap.statuses);
+            changed = true;
         }
         if self.status_poller.is_some() && self.next_status_poll.is_some_and(|due| now >= due) {
             self.request_status_poll(false);
         }
         if let Some(results) = self.quota_fetcher.as_ref().map(QuotaFetcher::try_recv_all) {
             for res in results {
+                changed = true;
                 let entry = self.quotas.entry(res.agent_id).or_default();
                 entry.loading_since = None;
                 match res.outcome {
@@ -989,6 +995,14 @@ impl App {
                 }
             }
         }
+        changed
+    }
+
+    /// Whether a spinner is on screen, so frames must keep coming even without
+    /// input. Slower clocks (elapsed time, cache countdown) do not count.
+    pub fn is_animating(&self) -> bool {
+        self.sessions.iter().any(|s| s.status == Status::Running)
+            || self.quotas.values().any(|q| q.loading_since.is_some())
     }
 
     fn enter_leader(&mut self) {
@@ -6575,6 +6589,29 @@ mod tests {
         assert_eq!(app.message(), None);
         app.tick();
         assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn tick_reports_visible_changes_and_only_running_turns_animate() {
+        let (mut app, _rx) = app_with_session();
+        app.sessions[0].status = Status::Idle;
+        assert!(!app.tick());
+        assert!(!app.is_animating());
+
+        app.set_message("hi");
+        assert!(!app.tick());
+        if let Some(n) = &mut app.notice {
+            n.expires_at = Instant::now();
+        }
+        assert!(app.tick());
+        assert!(!app.tick());
+
+        app.enter_leader();
+        app.leader_due = Some(Instant::now());
+        assert!(app.tick());
+
+        app.sessions[0].status = Status::Running;
+        assert!(app.is_animating());
     }
 
     #[test]
