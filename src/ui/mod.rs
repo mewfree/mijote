@@ -25,7 +25,8 @@ pub use graphics::GraphicsMode;
 pub use graphics::{KittyGraphics, ScreenThumb, DEFAULT_THUMB_COLS, THUMB_ROWS, THUMB_STRIP_ROWS};
 
 use crate::agent::acp::{
-    CostInfo, ElicitationRequest, FieldKind, SubagentState, TokenUsage, ToolContent,
+    CostInfo, ElicitationRequest, FieldKind, SelectOptionInfo, SubagentState, TokenUsage,
+    ToolContent,
 };
 use crate::agent::install::AgentStatus;
 use crate::app::{
@@ -222,46 +223,19 @@ pub fn render(f: &mut Frame, app: &App) {
     let input = l.input;
     let status = l.status;
 
-    let mut modal_open = false;
-    if app.mode == Mode::Picker {
-        render_picker(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Model {
-        render_models(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Effort {
-        render_effort(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::SessionModes {
-        render_session_mode(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Switcher {
-        render_switcher(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Help {
-        render_help(f);
-        modal_open = true;
-    }
-    if app.mode == Mode::Rename {
-        render_rename(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Task {
-        render_task(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::History {
-        render_history(f, app);
-        modal_open = true;
-    }
-    if app.mode == Mode::Usage {
-        render_usage(f, app);
-        modal_open = true;
+    let mut modal_open = true;
+    match app.mode {
+        Mode::Picker => render_picker(f, app),
+        Mode::Model => render_models(f, app),
+        Mode::Effort => render_effort(f, app),
+        Mode::SessionModes => render_session_mode(f, app),
+        Mode::Switcher => render_switcher(f, app),
+        Mode::Help => render_help(f),
+        Mode::Rename => render_rename(f, app),
+        Mode::Task => render_task(f, app),
+        Mode::History => render_history(f, app),
+        Mode::Usage => render_usage(f, app),
+        Mode::Normal | Mode::Insert | Mode::Sidebar | Mode::Search => modal_open = false,
     }
     if let Some(s) = app.current() {
         if s.pending.is_some() {
@@ -732,10 +706,6 @@ fn bracketed_bar_spans(pct: f64, width: usize, color: Color) -> Vec<Span<'static
     spans
 }
 
-fn spans_width(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(|s| s.content.chars().count()).sum()
-}
-
 fn format_cache_remaining(rem: std::time::Duration) -> String {
     let secs = rem.as_secs().max(1);
     if secs >= 10 * 60 {
@@ -939,7 +909,7 @@ fn prompt_usage_title(usage: &SessionUsage, max_width: usize) -> Option<Line<'st
     None
 }
 
-fn spans_display_width(spans: &[Span<'_>]) -> usize {
+fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| str_width(s.content.as_ref())).sum()
 }
 
@@ -949,7 +919,7 @@ fn truncate_spans<'a>(spans: Vec<Span<'a>>, max_width: usize) -> Vec<Span<'a>> {
     if max_width == 0 {
         return Vec::new();
     }
-    if spans_display_width(&spans) <= max_width {
+    if spans_width(&spans) <= max_width {
         return spans;
     }
     let limit = max_width.saturating_sub(1);
@@ -1139,9 +1109,17 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
 
     let active_order = app.sidebar_active_order();
     let recent_indices = app.sidebar_recent_indices();
-    let items = app.sidebar_items();
+    // Same order as `App::sidebar_items`.
     let focused_item = focused
-        .then(|| items.get(app.sidebar_cursor).cloned())
+        .then(|| {
+            let cursor = app.sidebar_cursor;
+            match active_order.get(cursor) {
+                Some(&si) => Some(SidebarItem::Active(si)),
+                None => recent_indices
+                    .get(cursor - active_order.len())
+                    .map(|&ri| SidebarItem::Recent(ri)),
+            }
+        })
         .flatten();
 
     struct Row {
@@ -1579,7 +1557,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
     let mut pr_link: Option<(usize, usize, String)> = None;
     if let Some(pr) = app.session_pr(&s.key, s.pr.as_ref()) {
         left.push(Span::raw("  "));
-        let start_col = spans_display_width(&left);
+        let start_col = spans_width(&left);
         let badge = pr_badge_span(pr);
         let badge_w = str_width(badge.content.as_ref());
         left.push(badge);
@@ -1613,7 +1591,7 @@ fn render_header(f: &mut Frame, app: &App, area: Rect) {
         left.push(Span::styled(" · full trace", Style::new().fg(ACCENT)));
     }
 
-    let right_w = spans_display_width(&right);
+    let right_w = spans_width(&right);
     let left_budget = if right_w == 0 {
         area.width as usize
     } else {
@@ -2486,11 +2464,7 @@ fn transcript_lines_with_links(
                     continue;
                 }
 
-                let is_live_tail = i == s.entries.len()
-                    && matches!(
-                        s.status,
-                        Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
-                    );
+                let is_live_tail = i == s.entries.len() && s.is_busy();
 
                 if !stats.is_collapsible() {
                     if let Some((title, kind, status, _)) = stats.single_tool {
@@ -3346,7 +3320,7 @@ fn render_status(f: &mut Frame, app: &App, area: Rect) {
     } else {
         0
     };
-    let left_w = spans_display_width(&spans);
+    let left_w = spans_width(&spans);
     let fits_right = show_help_cue && left_w + right_w + 2 <= area.width as usize;
     let left_budget = if fits_right {
         (area.width as usize).saturating_sub(right_w + 2)
@@ -4482,27 +4456,44 @@ fn render_models(f: &mut Frame, app: &App) {
 
 fn render_effort(f: &mut Frame, app: &App) {
     let Some(s) = app.current() else { return };
-    let current = s.effort();
-    let has_desc = s.effort.available.iter().any(|e| e.description.is_some());
-    let width = if has_desc { 62 } else { 44 };
-    let area = centered(f.area(), width, s.effort.available.len() as u16 + 4);
+    render_option_picker(
+        f,
+        "effort",
+        62,
+        &s.effort.available,
+        s.effort(),
+        app.effort_cursor,
+    );
+}
+
+/// Numbered single-choice modal, `wide` columns across when any option has a
+/// description to show.
+fn render_option_picker(
+    f: &mut Frame,
+    title: &'static str,
+    wide: u16,
+    options: &[SelectOptionInfo],
+    current: Option<&str>,
+    cursor: usize,
+) {
+    let has_desc = options.iter().any(|o| o.description.is_some());
+    let width = if has_desc { wide } else { 44 };
+    let area = centered(f.area(), width, options.len() as u16 + 4);
     let inner_w = area.width.saturating_sub(8) as usize;
-    let items: Vec<ListItem> = s
-        .effort
-        .available
+    let items: Vec<ListItem> = options
         .iter()
         .enumerate()
-        .map(|(i, e)| {
-            let mark = if current == Some(e.id.as_str()) {
+        .map(|(i, o)| {
+            let mark = if current == Some(o.id.as_str()) {
                 " ✓"
             } else {
                 ""
             };
             let idx = format!("{} ", i + 1);
-            let label = format!("{}{mark}", e.name);
-            let mut spans = vec![Span::styled(idx.clone(), DIM), Span::raw(label.clone())];
-            if let Some(desc) = &e.description {
-                let used = idx.chars().count() + label.chars().count() + 2;
+            let label = format!("{}{mark}", o.name);
+            let used = idx.chars().count() + label.chars().count() + 2;
+            let mut spans = vec![Span::styled(idx, DIM), Span::raw(label)];
+            if let Some(desc) = &o.description {
                 let room = inner_w.saturating_sub(used);
                 if room >= 4 {
                     spans.push(Span::styled(format!("  {}", fit(desc, room)), DIM));
@@ -4512,10 +4503,10 @@ fn render_effort(f: &mut Frame, app: &App) {
         })
         .collect();
     let mut state = ListState::default();
-    state.select(Some(app.effort_cursor));
+    state.select(Some(cursor));
     let list = List::new(items)
         .block(modal(
-            "effort",
+            title,
             ACCENT,
             hint_line(&[("Enter", "choose"), ("Esc", "close")]),
         ))
@@ -4552,47 +4543,14 @@ fn session_mode_style(id: &str, name: &str) -> Style {
 
 fn render_session_mode(f: &mut Frame, app: &App) {
     let Some(s) = app.current() else { return };
-    let current = s.session_mode();
-    let has_desc = s.modes.available.iter().any(|m| m.description.is_some());
-    let width = if has_desc { 66 } else { 44 };
-    let area = centered(f.area(), width, s.modes.available.len() as u16 + 4);
-    let inner_w = area.width.saturating_sub(8) as usize;
-    let items: Vec<ListItem> = s
-        .modes
-        .available
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let mark = if current == Some(m.id.as_str()) {
-                " ✓"
-            } else {
-                ""
-            };
-            let idx = format!("{} ", i + 1);
-            let label = format!("{}{mark}", m.name);
-            let mut spans = vec![Span::styled(idx.clone(), DIM), Span::raw(label.clone())];
-            if let Some(desc) = &m.description {
-                let used = idx.chars().count() + label.chars().count() + 2;
-                let room = inner_w.saturating_sub(used);
-                if room >= 4 {
-                    spans.push(Span::styled(format!("  {}", fit(desc, room)), DIM));
-                }
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let mut state = ListState::default();
-    state.select(Some(app.session_mode_cursor));
-    let list = List::new(items)
-        .block(modal(
-            "mode",
-            ACCENT,
-            hint_line(&[("Enter", "choose"), ("Esc", "close")]),
-        ))
-        .highlight_symbol("▌ ")
-        .highlight_style(BOLD.fg(ACCENT).bg(SELECTED_BG));
-    f.render_widget(Clear, area);
-    f.render_stateful_widget(list, area, &mut state);
+    render_option_picker(
+        f,
+        "mode",
+        66,
+        &s.modes.available,
+        s.session_mode(),
+        app.session_mode_cursor,
+    );
 }
 
 fn render_help(f: &mut Frame) {

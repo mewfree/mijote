@@ -7,11 +7,12 @@
 use std::path::Path;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use super::{wrap_code, ACCENT, CODE_FG, DIM};
+use crate::files::percent_decode;
 
 /// A clickable link region on one rendered markdown line (0-based line index
 /// and display-column range `[start_col, end_col)` within that line).
@@ -459,8 +460,6 @@ impl Renderer<'_> {
     }
 }
 
-use ratatui::style::Color;
-
 struct ParsedFileUri {
     compact_path: String,
     lines: Option<String>,
@@ -477,7 +476,8 @@ fn parse_file_uri(url: &str, cwd: Option<&Path>) -> Option<ParsedFileUri> {
         Some((p, f)) => (p, Some(f)),
         None => (rest, None),
     };
-    let decoded = percent_decode(raw_path);
+    let decoded =
+        String::from_utf8(percent_decode(raw_path)).unwrap_or_else(|_| raw_path.to_string());
     let compact_path = match cwd {
         Some(base) => {
             let base_str = base.to_string_lossy();
@@ -526,33 +526,6 @@ fn parse_line_fragment(frag: &str) -> Option<String> {
         return Some(f.to_string());
     }
     None
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Whether `label` already names the file referenced by `compact_path`
