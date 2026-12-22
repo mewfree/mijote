@@ -261,13 +261,18 @@ fn decode_file_uri(s: &str) -> Option<String> {
     if !path_part.starts_with('/') {
         return None;
     }
-    let bytes = path_part.as_bytes();
+    String::from_utf8(percent_decode(path_part)).ok()
+}
+
+/// Bytes of `s` with every valid `%XX` escape decoded.
+pub fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -275,7 +280,7 @@ fn decode_file_uri(s: &str) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).ok()
+    out
 }
 
 fn hex_val(b: u8) -> Option<u8> {

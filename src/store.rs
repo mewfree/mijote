@@ -86,19 +86,14 @@ impl Record {
     pub fn effective_updated_at(&self, key: &str) -> u128 {
         self.updated_at
             .map(u128::from)
-            .or_else(|| {
-                key.split_once('-')
-                    .and_then(|(n, _)| n.parse::<u128>().ok())
-            })
+            .or_else(|| key_millis(key))
             .unwrap_or(0)
     }
 }
 
 /// Current unix timestamp in milliseconds.
 pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    u64::try_from(unix_millis()).unwrap_or(u64::MAX)
 }
 
 /// Maximum number of submitted prompts kept in persistent history.
@@ -111,36 +106,25 @@ pub struct Store {
 
 /// A fresh, sortable record key: `<unix millis>-<agent>`.
 pub fn new_key(agent: &str) -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    format!("{ms}-{agent}")
+    format!("{}-{agent}", unix_millis())
 }
 
 /// A fresh, sortable record key guaranteed to differ from `previous` even when
 /// called within the same millisecond.
 pub fn next_key(agent: &str, previous: &str) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    let now = unix_millis();
     let candidate = format!("{now}-{agent}");
     if candidate != previous {
         return candidate;
     }
-    let prev_ts = previous
-        .split_once('-')
-        .and_then(|(n, _)| n.parse::<u128>().ok())
-        .unwrap_or(0);
+    let prev_ts = key_millis(previous).unwrap_or(0);
     format!("{}-{agent}", prev_ts.max(now).saturating_add(1))
 }
 
 /// Key ordering for `<unix millis>-<agent>` keys: compares the leading numeric
 /// timestamp when present, falling back to lexicographic order.
 fn key_order(key: &str) -> (Option<u128>, &str) {
-    let ts = key
-        .split_once('-')
-        .and_then(|(n, _)| n.parse::<u128>().ok());
-    (ts, key)
+    (key_millis(key), key)
 }
 
 /// Canonical identifier for the project containing `cwd`: the main git
@@ -210,6 +194,34 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Write atomically (temp file + rename), creating the parent directory, so a
+/// crash never leaves a half-written file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Read a session record; `None` when missing, unreadable, or corrupt.
+fn read_record(path: &Path) -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Leading `<unix millis>` of a record key.
+fn key_millis(key: &str) -> Option<u128> {
+    key.split_once('-')?.0.parse().ok()
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -235,14 +247,9 @@ impl Store {
             .join(format!("{slug}-{hash:016x}.json"))
     }
 
-    /// Write atomically (temp file + rename) so a crash never leaves a
-    /// half-written record.
+    /// Write one session record.
     pub fn save(&self, key: &str, record: &Record) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.path(key);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(record)?)?;
-        std::fs::rename(tmp, path)
+        write_atomic(&self.path(key), &serde_json::to_vec_pretty(record)?)
     }
 
     pub fn remove(&self, key: &str) {
@@ -252,11 +259,7 @@ impl Store {
     /// Clear the saved worktree metadata on an existing record (e.g. after the
     /// user deletes the worktree on exit) while keeping the transcript.
     pub fn clear_worktree(&self, key: &str) {
-        let path = self.path(key);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        let Ok(mut rec) = serde_json::from_slice::<Record>(&bytes) else {
+        let Some(mut rec) = read_record(&self.path(key)) else {
             return;
         };
         if rec.worktree.take().is_some() {
@@ -267,11 +270,7 @@ impl Store {
     /// Update the cached GitHub PR metadata on an existing record without
     /// changing its `updated_at` timestamp.
     pub fn update_pr(&self, key: &str, pr: &PrInfo) {
-        let path = self.path(key);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        let Ok(mut rec) = serde_json::from_slice::<Record>(&bytes) else {
+        let Some(mut rec) = read_record(&self.path(key)) else {
             return;
         };
         if rec.pr.as_ref() != Some(pr) {
@@ -282,13 +281,7 @@ impl Store {
 
     /// Persist UI preferences atomically under `prefs/ui.json`.
     pub fn save_ui_prefs(&self, prefs: &UiPrefs) -> std::io::Result<()> {
-        let path = self.ui_prefs_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(prefs)?)?;
-        std::fs::rename(tmp, path)
+        write_atomic(&self.ui_prefs_path(), &serde_json::to_vec_pretty(prefs)?)
     }
 
     /// Load persisted UI preferences, falling back to `UiPrefs::default()` when
@@ -302,11 +295,7 @@ impl Store {
 
     /// Record the agent id used in the most recent conversation.
     pub fn save_last_agent(&self, agent: &str) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.last_agent_path();
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, agent)?;
-        std::fs::rename(tmp, path)
+        write_atomic(&self.last_agent_path(), agent.as_bytes())
     }
 
     /// Agent id from the most recent conversation: the explicitly recorded
@@ -319,19 +308,13 @@ impl Store {
                 return Some(id.to_string());
             }
         }
-        let dir = std::fs::read_dir(&self.dir).ok()?;
-        dir.filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension()? != "json" {
-                    return None;
-                }
-                let key = path.file_stem()?.to_string_lossy().into_owned();
-                let record: Record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-                Some((key, record.agent))
-            })
-            .max_by(|a, b| key_order(&a.0).cmp(&key_order(&b.0)))
-            .map(|(_, agent)| agent)
+        // Keys sort by creation time, so only the newest readable record is parsed.
+        let mut files = self.record_files();
+        files.sort_by(|(a, _), (b, _)| key_order(b).cmp(&key_order(a)));
+        files
+            .iter()
+            .find_map(|(_, path)| read_record(path))
+            .map(|rec| rec.agent)
     }
 
     /// Persist submitted prompt history for `project` atomically, keeping at
@@ -339,14 +322,11 @@ impl Store {
     /// concurrent instances in different projects never overwrite each other
     /// and top-level session loading ignores them.
     pub fn save_history(&self, project: &Path, entries: &[String]) -> std::io::Result<()> {
-        let path = self.history_path(project);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let start = entries.len().saturating_sub(HISTORY_LIMIT);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&entries[start..])?)?;
-        std::fs::rename(tmp, path)
+        write_atomic(
+            &self.history_path(project),
+            &serde_json::to_vec(&entries[start..])?,
+        )
     }
 
     /// Load persisted prompt history for `project`, oldest first. Missing or
@@ -366,6 +346,23 @@ impl Store {
         entries
     }
 
+    /// `(key, path)` of every record file, in no particular order.
+    fn record_files(&self) -> Vec<(String, PathBuf)> {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        dir.flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension()? != "json" {
+                    return None;
+                }
+                let key = path.file_stem()?.to_string_lossy().into_owned();
+                Some((key, path))
+            })
+            .collect()
+    }
+
     /// Valid session records saved for `cwd` (both open and closed), sorted
     /// newest first by last-updated timestamp. Unreadable or corrupt files are
     /// skipped rather than blocking startup.
@@ -379,20 +376,10 @@ impl Store {
     /// All valid session records across every directory (both open and closed),
     /// sorted newest first by last-updated timestamp.
     pub fn load_all(&self) -> Vec<(String, Record)> {
-        let Ok(dir) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, Record)> = dir
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension()? != "json" {
-                    return None;
-                }
-                let key = path.file_stem()?.to_string_lossy().into_owned();
-                let record: Record = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-                Some((key, record))
-            })
+        let mut out: Vec<(String, Record)> = self
+            .record_files()
+            .into_iter()
+            .filter_map(|(key, path)| Some((key, read_record(&path)?)))
             .collect();
         out.sort_by(|a, b| {
             let ta = a.1.effective_updated_at(&a.0);

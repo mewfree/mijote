@@ -1008,6 +1008,12 @@ impl App {
         self.sessions.get_mut(self.selected)
     }
 
+    /// Whether the current session is waiting on a permission or question modal.
+    fn has_pending_request(&self) -> bool {
+        self.current()
+            .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+    }
+
     pub fn handle_msg(&mut self, msg: Msg) {
         if let UiMsg::Closed(closed) = msg.body {
             if closed.worktree_removed {
@@ -1201,12 +1207,7 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             self.clear_leader();
             match self.current_mut() {
-                Some(s)
-                    if matches!(
-                        s.status,
-                        Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
-                    ) =>
-                {
+                Some(s) if s.is_busy() => {
                     s.cancel();
                     self.question_draft = None;
                 }
@@ -1214,10 +1215,7 @@ impl App {
             }
             return;
         }
-        let modal_open = self.confirm.is_some()
-            || self
-                .current()
-                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some());
+        let modal_open = self.confirm.is_some() || self.has_pending_request();
         if ctrl && key.code == KeyCode::Char('d') {
             let scroll_ctx = !modal_open
                 && !self.sessions.is_empty()
@@ -1405,12 +1403,7 @@ impl App {
     /// Ask the event loop to read an image from the system clipboard and insert
     /// it into the prompt box.
     pub fn request_clipboard_image(&mut self) {
-        if self.sessions.is_empty()
-            || self.confirm.is_some()
-            || self
-                .current()
-                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
-        {
+        if self.sessions.is_empty() || self.confirm.is_some() || self.has_pending_request() {
             return;
         }
         if self.mode == Mode::Normal {
@@ -1429,9 +1422,7 @@ impl App {
         if self.mode != Mode::Insert
             || self.sessions.is_empty()
             || self.confirm.is_some()
-            || self
-                .current()
-                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+            || self.has_pending_request()
         {
             return;
         }
@@ -1585,12 +1576,7 @@ impl App {
     /// React to a mouse event on a terminal of `area`. Modals (picker,
     /// permission, confirm, help) own the screen, so the mouse is ignored then.
     pub fn handle_mouse(&mut self, ev: MouseEvent, area: Rect) {
-        if self.mode == Mode::Usage
-            && self.confirm.is_none()
-            && !self
-                .current()
-                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
-        {
+        if self.mode == Mode::Usage && self.confirm.is_none() && !self.has_pending_request() {
             match ev.kind {
                 MouseEventKind::ScrollUp => self.usage_scroll_up(3),
                 MouseEventKind::ScrollDown => self.usage_scroll_down(3),
@@ -1611,9 +1597,7 @@ impl App {
                 | Mode::History
                 | Mode::Usage
         ) || self.confirm.is_some()
-            || self
-                .current()
-                .is_some_and(|s| s.pending.is_some() || s.pending_question.is_some())
+            || self.has_pending_request()
         {
             return;
         }
@@ -2567,21 +2551,25 @@ impl App {
         }
     }
 
+    /// Transcript lines containing the search query, ignoring case.
+    fn find_search_matches(&self) -> Vec<usize> {
+        let needle = self.search_query.to_lowercase();
+        self.transcript_text
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn update_search(&mut self) {
         if self.search_query.is_empty() {
             self.search_matches.clear();
             self.search_current = None;
             return;
         }
-        let needle = self.search_query.to_lowercase();
-        self.search_matches = self
-            .transcript_text
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.to_lowercase().contains(&needle))
-            .map(|(i, _)| i)
-            .collect();
+        self.search_matches = self.find_search_matches();
         if self.search_matches.is_empty() {
             self.search_current = None;
         } else {
@@ -2594,15 +2582,7 @@ impl App {
         if self.search_query.is_empty() {
             return;
         }
-        let needle = self.search_query.to_lowercase();
-        let fresh: Vec<usize> = self
-            .transcript_text
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.to_lowercase().contains(&needle))
-            .map(|(i, _)| i)
-            .collect();
+        let fresh = self.find_search_matches();
         if fresh.is_empty() {
             self.search_matches.clear();
             self.search_current = None;
@@ -2657,12 +2637,7 @@ impl App {
 
     /// Quit now, or ask first when an agent is mid-turn.
     fn request_quit(&mut self) {
-        let busy = self.sessions.iter().any(|s| {
-            matches!(
-                s.status,
-                Status::Running | Status::AwaitingPermission | Status::AwaitingQuestion
-            )
-        });
+        let busy = self.sessions.iter().any(|s| s.is_busy());
         if busy {
             self.confirm = Some(Confirm::Quit);
         } else {
@@ -3239,13 +3214,9 @@ impl App {
     /// was that command. It is a terminal-UI command in Claude Code, so
     /// forwarding it to the agent is not reliable.
     fn slash_model(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/model") else {
+        let Some(want) = slash_arg(text, "/model") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false; // e.g. `/models`
-        }
-        let want = rest.trim();
         if want.is_empty() {
             self.open_models();
             return true;
@@ -3260,13 +3231,7 @@ impl App {
             .find(|m| m.id.eq_ignore_ascii_case(want) || m.name.eq_ignore_ascii_case(want))
             .map(|m| m.id.clone());
         let msg = if s.models.available.is_empty() {
-            if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer model selection", s.spec.name)
-            }
+            wake_or_unsupported(s, "model selection")
         } else if !s.can_prompt() {
             "change the model between turns".into()
         } else if let Some(id) = found {
@@ -3510,13 +3475,7 @@ impl App {
     fn open_models(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.models.available.is_empty() {
-            let msg = if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer model selection", s.spec.name)
-            };
+            let msg = wake_or_unsupported(s, "model selection");
             self.set_message(msg);
         } else if !s.can_prompt() {
             self.set_message("change the model between turns");
@@ -3656,7 +3615,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.step_model_field(1),
             KeyCode::Enter => self.choose_model(self.model_cursor),
             KeyCode::Char(c) => {
-                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                if let Some(i) = digit_index(c) {
                     self.choose_model(i);
                 }
             }
@@ -3716,13 +3675,9 @@ impl App {
     /// Handle `/effort` and `/effort <level>` locally; returns whether `text`
     /// was that command.
     fn slash_effort(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/effort") else {
+        let Some(want) = slash_arg(text, "/effort") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false; // e.g. `/efforts`
-        }
-        let want = rest.trim();
         if want.is_empty() {
             self.open_effort();
             return true;
@@ -3737,13 +3692,7 @@ impl App {
             .find(|e| e.id.eq_ignore_ascii_case(want) || e.name.eq_ignore_ascii_case(want))
             .map(|e| e.id.clone());
         let msg = if s.effort.available.is_empty() {
-            if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer effort selection", s.spec.name)
-            }
+            wake_or_unsupported(s, "effort selection")
         } else if !s.can_prompt() {
             "change the effort level between turns".into()
         } else if let Some(id) = found {
@@ -3760,13 +3709,7 @@ impl App {
     fn open_effort(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.effort.available.is_empty() {
-            let msg = if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer effort selection", s.spec.name)
-            };
+            let msg = wake_or_unsupported(s, "effort selection");
             self.set_message(msg);
         } else if !s.can_prompt() {
             self.set_message("change the effort level between turns");
@@ -3791,7 +3734,7 @@ impl App {
             }
             KeyCode::Enter => self.choose_effort(self.effort_cursor),
             KeyCode::Char(c) => {
-                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                if let Some(i) = digit_index(c) {
                     self.choose_effort(i);
                 }
             }
@@ -3811,13 +3754,9 @@ impl App {
     /// Handle `/mode` and `/mode <name>` locally; returns whether `text` was
     /// that command.
     fn slash_mode(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/mode") else {
+        let Some(want) = slash_arg(text, "/mode") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false; // e.g. `/modes`
-        }
-        let want = rest.trim();
         if want.is_empty() {
             self.open_session_mode();
             return true;
@@ -3832,13 +3771,7 @@ impl App {
             .find(|m| m.id.eq_ignore_ascii_case(want) || m.name.eq_ignore_ascii_case(want))
             .map(|m| m.id.clone());
         let msg = if s.modes.available.is_empty() {
-            if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer session modes", s.spec.name)
-            }
+            wake_or_unsupported(s, "session modes")
         } else if !s.can_prompt() {
             "change the mode between turns".into()
         } else if let Some(id) = found {
@@ -3855,13 +3788,7 @@ impl App {
     fn open_session_mode(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.modes.available.is_empty() {
-            let msg = if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer session modes", s.spec.name)
-            };
+            let msg = wake_or_unsupported(s, "session modes");
             self.set_message(msg);
         } else if !s.can_prompt() {
             self.set_message("change the mode between turns");
@@ -3877,13 +3804,7 @@ impl App {
     fn cycle_session_mode(&mut self) {
         let Some(s) = self.current_mut() else { return };
         if s.modes.available.is_empty() {
-            let msg = if s.status == Status::Dormant && s.wake() {
-                "starting agent…".into()
-            } else if s.status == Status::Starting {
-                "agent is still starting".into()
-            } else {
-                format!("{} does not offer session modes", s.spec.name)
-            };
+            let msg = wake_or_unsupported(s, "session modes");
             self.set_message(msg);
             return;
         }
@@ -3918,7 +3839,7 @@ impl App {
             }
             KeyCode::Enter => self.choose_session_mode(self.session_mode_cursor),
             KeyCode::Char(c) => {
-                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                if let Some(i) = digit_index(c) {
                     self.choose_session_mode(i);
                 }
             }
@@ -4011,7 +3932,7 @@ impl App {
                 }
             }
             KeyCode::Char(c) => {
-                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                if let Some(i) = digit_index(c) {
                     if let Some(&target) = order.get(i) {
                         self.switch_to(target);
                     }
@@ -4153,13 +4074,10 @@ impl App {
     /// Handle `/usage [refresh]` locally: opens the usage & quota modal without
     /// sending a turn to the agent.
     fn slash_usage(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/usage") else {
+        let Some(arg) = slash_arg(text, "/usage") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false;
-        }
-        let arg = rest.trim().to_ascii_lowercase();
+        let arg = arg.to_ascii_lowercase();
         match arg.as_str() {
             "" => self.open_usage(),
             "refresh" | "sync" => self.open_usage_with_refresh(true),
@@ -4217,13 +4135,9 @@ impl App {
     /// Handle `/task` and `/task <name>` locally; returns whether `text` was
     /// that command. Passing `-` or `clear` clears the session's task.
     fn slash_task(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/task") else {
+        let Some(want) = slash_arg(text, "/task") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false;
-        }
-        let want = rest.trim();
         if want.is_empty() {
             self.open_task(self.selected, Mode::Normal);
             return true;
@@ -4249,13 +4163,10 @@ impl App {
 
     /// Handle `/sidebar [show|hide|focus|repo|all|refresh]` locally.
     fn slash_sidebar(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/sidebar") else {
+        let Some(arg) = slash_arg(text, "/sidebar") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false;
-        }
-        let arg = rest.trim().to_ascii_lowercase();
+        let arg = arg.to_ascii_lowercase();
         match arg.as_str() {
             "" | "toggle" => self.toggle_sidebar(),
             "show" | "on" => {
@@ -4304,13 +4215,10 @@ impl App {
     /// ACP session in place while keeping the agent, worktree, label, task,
     /// and model/effort/mode settings.
     fn slash_clear(&mut self, text: &str) -> bool {
-        let Some(rest) = text.strip_prefix("/clear") else {
+        let Some(arg) = slash_arg(text, "/clear") else {
             return false;
         };
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return false; // e.g. `/clearing`
-        }
-        if !rest.trim().is_empty() {
+        if !arg.is_empty() {
             self.set_message("usage: /clear");
             return true;
         }
@@ -4971,14 +4879,22 @@ impl App {
         self.reopen_record(item.key, item.record);
     }
 
+    /// Switch to the session saved as `key` if it is already open.
+    fn switch_to_open(&mut self, key: &str) -> bool {
+        let Some(pos) = self.sessions.iter().position(|s| s.key == key) else {
+            return false;
+        };
+        self.history_searching = false;
+        self.switch_to(pos);
+        self.set_message(format!(
+            "switched to {}",
+            self.sessions[pos].display_title()
+        ));
+        true
+    }
+
     fn reopen_session_by_key(&mut self, key: &str) {
-        if let Some(pos) = self.sessions.iter().position(|s| s.key == key) {
-            self.history_searching = false;
-            self.switch_to(pos);
-            self.set_message(format!(
-                "switched to {}",
-                self.sessions[pos].display_title()
-            ));
+        if self.switch_to_open(key) {
             return;
         }
         let found = self
@@ -4996,13 +4912,7 @@ impl App {
     }
 
     fn reopen_record(&mut self, key: String, record: crate::store::Record) {
-        if let Some(pos) = self.sessions.iter().position(|s| s.key == key) {
-            self.history_searching = false;
-            self.switch_to(pos);
-            self.set_message(format!(
-                "switched to {}",
-                self.sessions[pos].display_title()
-            ));
+        if self.switch_to_open(&key) {
             return;
         }
         let Some(spec) = agent::find(&record.agent) else {
@@ -5094,7 +5004,7 @@ impl App {
             }
             KeyCode::Enter => self.pick(self.picker_cursor),
             KeyCode::Char(c) => {
-                if let Some(i) = c.to_digit(10).and_then(|d| (d as usize).checked_sub(1)) {
+                if let Some(i) = digit_index(c) {
                     self.pick(i);
                 }
             }
@@ -5173,6 +5083,30 @@ impl App {
         }
         self.scroll = 0;
     }
+}
+
+/// The trimmed argument when `text` is the local command `cmd` (e.g. `/model`),
+/// alone or followed by whitespace. `None` for anything else, like `/models`.
+fn slash_arg<'a>(text: &'a str, cmd: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(cmd)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// Why `s` lists no choices for `feature` yet: a standby agent is woken so it
+/// can advertise them, otherwise the agent does not offer any.
+fn wake_or_unsupported(s: &mut Session, feature: &str) -> String {
+    if s.status == Status::Dormant && s.wake() {
+        "starting agent…".into()
+    } else if s.status == Status::Starting {
+        "agent is still starting".into()
+    } else {
+        format!("{} does not offer {feature}", s.spec.name)
+    }
+}
+
+/// Zero-based index for a `1`-`9` picker shortcut.
+fn digit_index(c: char) -> Option<usize> {
+    (c.to_digit(10)? as usize).checked_sub(1)
 }
 
 /// Extract a concise single-line preview from a saved session's transcript:
