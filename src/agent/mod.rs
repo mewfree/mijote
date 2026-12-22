@@ -17,9 +17,6 @@ pub enum Install {
         package: &'static str,
         version: &'static str,
     },
-    /// Not auto-installed; show this hint instead.
-    #[allow(dead_code)]
-    Manual(&'static str),
 }
 
 /// How to launch an agent that speaks ACP over stdio.
@@ -81,17 +78,13 @@ pub fn find(id: &str) -> Option<&'static AgentSpec> {
 }
 
 /// Default agent for a new session: the first known backend already installed
-/// (in mijote's data dir or on `PATH`), falling back to the first
-/// auto-installable backend (Claude Code).
+/// (in mijote's data dir or on `PATH`), falling back to the first known one
+/// (Claude Code, which is auto-installable).
 pub fn default_agent() -> Option<&'static AgentSpec> {
     KNOWN
         .iter()
         .find(|a| install::locate(a).is_some())
-        .or_else(|| {
-            KNOWN
-                .iter()
-                .find(|a| !matches!(a.install, Install::Manual(_)))
-        })
+        .or_else(|| KNOWN.first())
 }
 
 /// Locate `bin` on `PATH`.
@@ -108,7 +101,7 @@ mod tests {
 
     #[test]
     fn default_agent_returns_known_spec() {
-        let spec = default_agent().expect("KNOWN has auto-installable agents");
+        let spec = default_agent().expect("KNOWN is not empty");
         assert!(find(spec.id).is_some());
     }
 }

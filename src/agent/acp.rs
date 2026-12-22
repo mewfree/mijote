@@ -704,7 +704,6 @@ impl ModelState {
     }
 
     /// Display name for `id`, falling back to the id itself.
-    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
@@ -787,7 +786,6 @@ impl EffortState {
     }
 
     /// Display name for `id`, falling back to the id itself.
-    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
@@ -908,7 +906,6 @@ impl SessionModeState {
     }
 
     /// Display name for `id`, falling back to the id itself.
-    #[allow(dead_code)]
     pub fn display(&self, id: &str) -> String {
         self.available
             .iter()
@@ -1012,15 +1009,6 @@ impl ExtraConfigOption {
             });
         }
         out
-    }
-
-    /// Display name for `id`, falling back to the id itself.
-    #[allow(dead_code)]
-    pub fn display(&self, id: &str) -> String {
-        self.available
-            .iter()
-            .find(|o| o.id == id)
-            .map_or_else(|| id.to_string(), |o| o.name.clone())
     }
 }
 
@@ -1620,11 +1608,6 @@ impl AcpClient {
 
     /// Reattach to an existing ACP session without replaying transcript history
     /// (requires `agentCapabilities.sessionCapabilities.resume`).
-    #[allow(dead_code)]
-    pub fn resume_session(&mut self, session_id: &str, cwd: &Path) -> Result<String, AcpError> {
-        self.resume_session_with_meta(session_id, cwd, None)
-    }
-
     pub fn resume_session_with_meta(
         &mut self,
         session_id: &str,
@@ -1655,11 +1638,6 @@ impl AcpClient {
     /// Reload an existing ACP session (requires `agentCapabilities.loadSession`).
     /// Historical replay notifications are absorbed while still updating
     /// config options, commands, and usage.
-    #[allow(dead_code)]
-    pub fn load_session(&mut self, session_id: &str, cwd: &Path) -> Result<String, AcpError> {
-        self.load_session_with_meta(session_id, cwd, None)
-    }
-
     pub fn load_session_with_meta(
         &mut self,
         session_id: &str,
@@ -2891,7 +2869,7 @@ for line in sys.stdin:
         assert_eq!(extra.len(), 2);
         assert_eq!(extra[0].id, "planner");
         assert_eq!(extra[0].current.as_deref(), Some("neon"));
-        assert_eq!(extra[0].display("carbon"), "Gemini Carbon");
+        assert_eq!(extra[0].available[1].name, "Gemini Carbon");
         assert_eq!(extra[1].id, "executor_effort");
         assert_eq!(extra[1].available.len(), 2);
 

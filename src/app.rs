@@ -5062,14 +5062,7 @@ impl App {
         self.set_message(format!("reopened {title}"));
     }
     fn open_picker(&mut self, isolated: bool) {
-        let agents = agent::KNOWN
-            .iter()
-            .filter(|a| {
-                !matches!(a.install, agent::Install::Manual(_))
-                    || agent::install::locate(a).is_some()
-            })
-            .collect();
-        self.open_picker_with(agents, isolated);
+        self.open_picker_with(agent::KNOWN.iter().collect(), isolated);
     }
 
     fn open_picker_with(&mut self, agents: Vec<&'static AgentSpec>, isolated: bool) {

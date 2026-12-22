@@ -633,7 +633,7 @@ fn expand_mentions_inner(
                 .next_back()
                 .is_some_and(char::is_whitespace);
         if at_boundary && bytes[i] == b'@' {
-            if let Some((raw_path, consumed, trailing)) = parse_mention_token(&text[i..]) {
+            if let Some((raw_path, consumed)) = parse_mention_token(&text[i..]) {
                 if let Some((block, extra_tail)) =
                     resolve_mention(raw_path, cwd, embed, supports_image)
                 {
@@ -642,7 +642,6 @@ fn expand_mentions_inner(
                     }
                     blocks.push(block);
                     text_buf.push_str(extra_tail);
-                    text_buf.push_str(trailing);
                     i += consumed;
                     continue;
                 }
@@ -660,8 +659,8 @@ fn expand_mentions_inner(
 }
 
 /// Parse `@"path with spaces"` or `@path` at the start of `s`.
-/// Returns `(candidate_path, bytes_consumed, trailing_unconsumed_slice)`.
-fn parse_mention_token(s: &str) -> Option<(&str, usize, &str)> {
+/// Returns `(candidate_path, bytes_consumed)`.
+fn parse_mention_token(s: &str) -> Option<(&str, usize)> {
     let rest = s.strip_prefix('@')?;
     if let Some(after_quote) = rest.strip_prefix('"') {
         let end = after_quote.find('"')?;
@@ -670,13 +669,13 @@ fn parse_mention_token(s: &str) -> Option<(&str, usize, &str)> {
             return None;
         }
         // `@` + `"` + path + `"`
-        return Some((path, 2 + end + 1, ""));
+        return Some((path, 2 + end + 1));
     }
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     if end == 0 {
         return None;
     }
-    Some((&rest[..end], 1 + end, ""))
+    Some((&rest[..end], 1 + end))
 }
 
 fn resolve_mention<'a>(
