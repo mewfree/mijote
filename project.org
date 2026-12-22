@@ -158,3 +158,6 @@ Upgraded =Mode::Model= with =/= live search filtering, grouping of =Orchestrator
 
 ** DONE /usage command and quota status bars
 Added local =/usage [refresh]= slash command (taking precedence over agent =/usage= commands so it never pollutes transcripts or queues behind running turns), background CLI quota fetching (=src/agent/quota.rs= wrapping =agy usage --json= with 30s cache TTL and =r= manual refresh), and upgraded scrollable =Mode::Usage= modal (=src/ui/mod.rs=, =src/app.rs=) with wide bracketed color-coded progress bars for context window and per-group account quota buckets, line-range counter, and keyboard/mouse-wheel scrolling.
+
+** DONE Code cleanup and rendering performance
+Removed dead code, folded duplicated ACP/session/app/ui helpers, and cut rendering cost: per-message markdown cache (=src/ui/markdown.rs=), redraw only on input, messages, or a running spinner with a 1s idle refresh (=src/main.rs=, =App::is_animating=), and an mtime-keyed record cache (=src/store.rs=).
